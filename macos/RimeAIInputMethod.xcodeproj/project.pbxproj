@@ -53,6 +53,7 @@
 		5363024BD41C7738D4147639 /* CompositionState+Derived.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CA9D2D65569B2CBDFF2CC54 /* CompositionState+Derived.swift */; };
 		536F60256C9AF5C0D54D13B3 /* Carbon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 788C51339ADFFBF98D03FA77 /* Carbon.framework */; };
 		539D78673F8F702399E58E73 /* VoiceIncrementalPolishPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09589F9ABF7D254D09C1D9B2 /* VoiceIncrementalPolishPipeline.swift */; };
+		55CC2609AAAC0102D2195C98 /* VoiceCorrectionPromptPanelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8350339FDCF97FF312D85FE5 /* VoiceCorrectionPromptPanelController.swift */; };
 		57869766E8A2C48D33B3E9B5 /* CandidateSelectionTransition.swift in Sources */ = {isa = PBXBuildFile; fileRef = D847EDE10A3888794F8039E9 /* CandidateSelectionTransition.swift */; };
 		59FEB28C6CF4A83061EEDC6A /* CloudGeneratedSentencePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C59B7B14C45CF921B6CE14E1 /* CloudGeneratedSentencePolicy.swift */; };
 		5A5B79189B04410AE73ECBEF /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 637A891DE7B132A9B509AA5B /* Security.framework */; };
@@ -229,6 +230,7 @@
 		7B69A4B25674C659EB6E168A /* RimeAIInputController+Panel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RimeAIInputController+Panel.swift"; sourceTree = "<group>"; };
 		7D5CD541C7D95B629AA8528F /* VoiceUsageBarChartView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceUsageBarChartView.swift; sourceTree = "<group>"; };
 		7F112BC2794546B4CCE8CFBA /* SettingsWindowSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindowSupport.swift; sourceTree = "<group>"; };
+		8350339FDCF97FF312D85FE5 /* VoiceCorrectionPromptPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceCorrectionPromptPanelController.swift; sourceTree = "<group>"; };
 		859DD8802FCF3A5A5C4F145C /* HistoryStore+Retrieval.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HistoryStore+Retrieval.swift"; sourceTree = "<group>"; };
 		874A3DD4E726FAEE606F0E69 /* ServiceLifecycleCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServiceLifecycleCoordinator.swift; sourceTree = "<group>"; };
 		87DDE5158A829612B2735A60 /* VoiceDictationProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceDictationProtocol.swift; sourceTree = "<group>"; };
@@ -525,6 +527,7 @@
 				348BD796A393233937883B3E /* RimeEngine.swift */,
 				7F112BC2794546B4CCE8CFBA /* SettingsWindowSupport.swift */,
 				6640B4A30C1AF0CBF17E1F68 /* VoiceClipboardPaster.swift */,
+				8350339FDCF97FF312D85FE5 /* VoiceCorrectionPromptPanelController.swift */,
 				AF8EA3E4F14D21D72F8FC48A /* VoiceDictationFallbackPolicy.swift */,
 				5310461FCC412B778653E6EE /* VoiceDictationPanelController.swift */,
 				41C9AA7A0DA73C724FF41604 /* VoiceDictationRuntime.swift */,
@@ -808,6 +811,7 @@
 				4734633A9C21FC03F70396EF /* VoiceASRArtifactStore.swift in Sources */,
 				67760F05B49DBD701DD31EA2 /* VoiceArtifactCoreExports.swift in Sources */,
 				1D9EEFDFD02B08E891B22EE4 /* VoiceClipboardPaster.swift in Sources */,
+				55CC2609AAAC0102D2195C98 /* VoiceCorrectionPromptPanelController.swift in Sources */,
 				50E6A8E6CB7D5F9E160BF537 /* VoiceDictationClientMachine.swift in Sources */,
 				AC883CE103A42A2542A1925C /* VoiceDictationCoordinator.swift in Sources */,
 				056E4847DECF681B31646624 /* VoiceDictationFallbackPolicy.swift in Sources */,

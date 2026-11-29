@@ -38,17 +38,29 @@ final class VoicePostCommitEditTracker {
         var lastRimeCommittedPinyin: String?
     }
 
+    struct PendingCorrectionProposal: Equatable {
+        let corrections: [VoiceLearnedCorrection]
+        let bundleIdentifier: String
+        let anchorRect: NSRect
+    }
+
     typealias PhraseRecorder = (String, String, String) -> Void
+
+    private static let maximumQueuedProposals = 8
 
     private let settings: RimeAISettingsStore
     private let phraseRecorder: PhraseRecorder
     /// 键盘改选学到的偏好：只进领域内短语库。
     private let keyboardPreferenceRecorder: PhraseRecorder
+    private let secureInputProvider: () -> Bool
     private var activeSession: ActiveSession?
     private var debounceWorkItem: DispatchWorkItem?
     private var expiryWorkItem: DispatchWorkItem?
+    private(set) var pendingProposal: PendingCorrectionProposal?
+    private var queuedProposals: [PendingCorrectionProposal] = []
 
-    var onCorrectionsLearned: (([VoiceLearnedCorrection], NSRect) -> Void)?
+    var onCorrectionsProposed: ((PendingCorrectionProposal) -> Void)?
+    var onPendingProposalCleared: (() -> Void)?
 
     private init() {
         settings = .shared
@@ -66,9 +78,10 @@ final class VoicePostCommitEditTracker {
                 bundleIdentifier: bundleIdentifier
             )
         }
+        secureInputProvider = { IsSecureEventInputEnabled() }
     }
 
-    /// 测试注入独立设置存储与可选短语记录回调（避免测试写入用户真实数据库）。
+    /// 测试注入独立设置存储、可选短语记录回调与安全输入探针（避免测试受宿主锁屏或真实数据库影响）。
     init(
         settings: RimeAISettingsStore,
         phraseRecorder: @escaping PhraseRecorder = { text, pinyin, bundleIdentifier in
@@ -84,11 +97,13 @@ final class VoicePostCommitEditTracker {
                 pinyinKeys: pinyin,
                 bundleIdentifier: bundleIdentifier
             )
-        }
+        },
+        secureInputProvider: @escaping () -> Bool = { IsSecureEventInputEnabled() }
     ) {
         self.settings = settings
         self.phraseRecorder = phraseRecorder
         self.keyboardPreferenceRecorder = keyboardPreferenceRecorder
+        self.secureInputProvider = secureInputProvider
     }
 
     /// AX 回读是否放行。读取光标周边文本属于额外的隐私边界：必须是
@@ -97,7 +112,7 @@ final class VoicePostCommitEditTracker {
         Self.axFallbackReadIsAllowed(
             optIn: settings.voiceAXFallbackReadEnabled,
             isProcessTrusted: AXIsProcessTrusted(),
-            isSecureInput: IsSecureEventInputEnabled()
+            isSecureInput: secureInputProvider()
         )
     }
 
@@ -245,7 +260,7 @@ final class VoicePostCommitEditTracker {
         guard var session = activeSession else {
             return
         }
-        guard !IsSecureEventInputEnabled() else {
+        guard !secureInputProvider() else {
             cancelForSecureInput()
             return
         }
@@ -279,7 +294,7 @@ final class VoicePostCommitEditTracker {
         guard var session = activeSession else {
             return
         }
-        guard !IsSecureEventInputEnabled() else {
+        guard !secureInputProvider() else {
             cancelForSecureInput()
             return
         }
@@ -310,7 +325,7 @@ final class VoicePostCommitEditTracker {
         guard var session = activeSession else {
             return
         }
-        guard !IsSecureEventInputEnabled() else {
+        guard !secureInputProvider() else {
             cancelForSecureInput()
             return
         }
@@ -356,13 +371,88 @@ final class VoicePostCommitEditTracker {
         settleActiveSession(reason: reason)
     }
 
-    /// 进入安全输入时 fail-closed：不读取、不结算、立刻清空全部内存状态。
+    /// 进入安全输入时 fail-closed：不读取、不结算、立刻清空全部内存状态与待确认提示（含排队提议）。
     func cancelForSecureInput() {
         disarm()
+        clearPendingProposal(clearQueue: true)
     }
 
     func clearEphemeralData() {
         disarm()
+        clearPendingProposal(clearQueue: true)
+    }
+
+    /// 设置或策略变更后复核活跃会话与待确认提议：若已不再允许学习则立即 fail-closed 清空并撤下提示。
+    func revalidateLearningEligibility() {
+        if let session = activeSession,
+           !canLearn(for: session.anchor.bundleIdentifier)
+        {
+            disarm()
+        }
+        queuedProposals.removeAll { !canLearn(for: $0.bundleIdentifier) }
+        if let proposal = pendingProposal,
+           !canLearn(for: proposal.bundleIdentifier)
+        {
+            pendingProposal = nil
+            presentNextQueuedProposalIfAvailable(notifyClearedIfNone: true)
+        }
+    }
+
+    /// 用户点击悬浮提示确认收录（或 5 秒自动确认）：将待确认纠错正式写入纠错映射、热词与短语库，
+    /// 随后若存在排队中的跨应用提议则自动展示下一条。
+    @discardableResult
+    func confirmPendingProposal(
+        _ proposal: PendingCorrectionProposal
+    ) -> [VoiceLearnedCorrection] {
+        guard pendingProposal == proposal else {
+            return []
+        }
+        pendingProposal = nil
+        guard !secureInputProvider() else {
+            queuedProposals.removeAll()
+            onPendingProposalCleared?()
+            return []
+        }
+        guard canLearn(for: proposal.bundleIdentifier) else {
+            queuedProposals.removeAll { !canLearn(for: $0.bundleIdentifier) }
+            presentNextQueuedProposalIfAvailable(notifyClearedIfNone: true)
+            return []
+        }
+        var newlyLearned: [VoiceLearnedCorrection] = []
+        for correction in proposal.corrections {
+            let changed = settings.recordVoiceLearnedCorrection(
+                wrong: correction.wrongText,
+                corrected: correction.correctedText,
+                hotword: correction.hotword
+            )
+            if let pinyin = correction.pinyinKeys, !pinyin.isEmpty {
+                phraseRecorder(
+                    correction.hotword,
+                    pinyin,
+                    proposal.bundleIdentifier
+                )
+            }
+            if changed {
+                settings.record(.voiceCorrectionLearned)
+                newlyLearned.append(correction)
+            }
+        }
+        presentNextQueuedProposalIfAvailable(notifyClearedIfNone: false)
+        return newlyLearned
+    }
+
+    /// 用户点击悬浮提示上的 `×` 取消收录：不写入任何词典或热词，并同步通知 UI 隐藏或展示下一条排队提议。
+    /// 传入 `nil` 表示全局清空全部待确认与排队提议。
+    func cancelPendingProposal(_ proposal: PendingCorrectionProposal? = nil) {
+        if let proposal {
+            guard pendingProposal == proposal else {
+                return
+            }
+            pendingProposal = nil
+            presentNextQueuedProposalIfAvailable(notifyClearedIfNone: true)
+        } else {
+            clearPendingProposal(clearQueue: true)
+        }
     }
 
     // MARK: - Settlement & Persistence
@@ -385,7 +475,7 @@ final class VoicePostCommitEditTracker {
         guard let session = activeSession else {
             return
         }
-        guard !IsSecureEventInputEnabled(),
+        guard !secureInputProvider(),
               canLearn(for: session.anchor.bundleIdentifier)
         else {
             disarm()
@@ -479,13 +569,42 @@ final class VoicePostCommitEditTracker {
         return []
     }
 
+    private func filterActionableAndRefreshExisting(
+        _ corrections: [VoiceLearnedCorrection],
+        bundleIdentifier: String
+    ) -> [VoiceLearnedCorrection] {
+        var actionable: [VoiceLearnedCorrection] = []
+        for correction in corrections {
+            switch settings.evaluateOrRefreshVoiceLearnedCorrection(
+                wrong: correction.wrongText,
+                corrected: correction.correctedText,
+                hotword: correction.hotword
+            ) {
+            case .needsConfirmation:
+                actionable.append(correction)
+            case .refreshedExisting:
+                // 已收录词条不再重复弹窗打扰，但保持刷新 LRU 顺序、热词置顶与短语库频次。
+                if let pinyin = correction.pinyinKeys, !pinyin.isEmpty {
+                    phraseRecorder(
+                        correction.hotword,
+                        pinyin,
+                        bundleIdentifier
+                    )
+                }
+            case .invalid:
+                break
+            }
+        }
+        return actionable
+    }
+
     private func persistAndNotify(
         _ corrections: [VoiceLearnedCorrection],
         bundleIdentifier: String,
         anchorRect: NSRect,
         isKeyboardOriginated: Bool
     ) {
-        guard !IsSecureEventInputEnabled(),
+        guard !secureInputProvider(),
               canLearn(for: bundleIdentifier)
         else {
             return
@@ -494,24 +613,132 @@ final class VoicePostCommitEditTracker {
             recordKeyboardPreferences(corrections, bundleIdentifier: bundleIdentifier)
             return
         }
-        var newlyLearned: [VoiceLearnedCorrection] = []
-        for correction in corrections {
-            let changed = settings.recordVoiceLearnedCorrection(
-                wrong: correction.wrongText,
-                corrected: correction.correctedText,
-                hotword: correction.hotword
+        let actionable = filterActionableAndRefreshExisting(
+            corrections,
+            bundleIdentifier: bundleIdentifier
+        )
+        guard !actionable.isEmpty else {
+            return
+        }
+
+        if let existing = pendingProposal {
+            if existing.bundleIdentifier == bundleIdentifier {
+                let merged = PendingCorrectionProposal(
+                    corrections: Self.mergeCorrections(
+                        existing.corrections,
+                        with: actionable
+                    ),
+                    bundleIdentifier: bundleIdentifier,
+                    anchorRect: anchorRect.isEmpty ? existing.anchorRect : anchorRect
+                )
+                pendingProposal = merged
+                onCorrectionsProposed?(merged)
+                return
+            }
+
+            // 跨应用的新提议到来时，保留当前提议完整的 5 秒可取消窗口，不提前落盘也不丢失，
+            // 将跨应用提议排队待当前提议确认或取消后再依次展示。
+            enqueueProposal(
+                corrections: actionable,
+                bundleIdentifier: bundleIdentifier,
+                anchorRect: anchorRect
             )
-            if let pinyin = correction.pinyinKeys, !pinyin.isEmpty {
-                phraseRecorder(correction.hotword, pinyin, bundleIdentifier)
+            return
+        }
+
+        let proposal = PendingCorrectionProposal(
+            corrections: actionable,
+            bundleIdentifier: bundleIdentifier,
+            anchorRect: anchorRect
+        )
+        pendingProposal = proposal
+        onCorrectionsProposed?(proposal)
+    }
+
+    private func enqueueProposal(
+        corrections: [VoiceLearnedCorrection],
+        bundleIdentifier: String,
+        anchorRect: NSRect
+    ) {
+        if let index = queuedProposals.firstIndex(where: {
+            $0.bundleIdentifier == bundleIdentifier
+        }) {
+            let existing = queuedProposals[index]
+            queuedProposals[index] = PendingCorrectionProposal(
+                corrections: Self.mergeCorrections(
+                    existing.corrections,
+                    with: corrections
+                ),
+                bundleIdentifier: bundleIdentifier,
+                anchorRect: anchorRect.isEmpty ? existing.anchorRect : anchorRect
+            )
+            return
+        }
+        if queuedProposals.count >= Self.maximumQueuedProposals {
+            queuedProposals.removeFirst()
+        }
+        queuedProposals.append(PendingCorrectionProposal(
+            corrections: corrections,
+            bundleIdentifier: bundleIdentifier,
+            anchorRect: anchorRect
+        ))
+    }
+
+    private func presentNextQueuedProposalIfAvailable(notifyClearedIfNone: Bool) {
+        while !queuedProposals.isEmpty {
+            let candidate = queuedProposals.removeFirst()
+            guard !secureInputProvider(),
+                  canLearn(for: candidate.bundleIdentifier)
+            else {
+                continue
             }
-            if changed {
-                settings.record(.voiceCorrectionLearned)
-                newlyLearned.append(correction)
+            let remainingActionable = filterActionableAndRefreshExisting(
+                candidate.corrections,
+                bundleIdentifier: candidate.bundleIdentifier
+            )
+            guard !remainingActionable.isEmpty else {
+                continue
+            }
+            let next = PendingCorrectionProposal(
+                corrections: remainingActionable,
+                bundleIdentifier: candidate.bundleIdentifier,
+                anchorRect: candidate.anchorRect
+            )
+            pendingProposal = next
+            onCorrectionsProposed?(next)
+            return
+        }
+        if notifyClearedIfNone {
+            onPendingProposalCleared?()
+        }
+    }
+
+    private static func mergeCorrections(
+        _ existing: [VoiceLearnedCorrection],
+        with incoming: [VoiceLearnedCorrection]
+    ) -> [VoiceLearnedCorrection] {
+        var merged = existing
+        for correction in incoming {
+            if let index = merged.firstIndex(where: {
+                $0.wrongText == correction.wrongText
+            }) {
+                merged[index] = correction
+            } else {
+                merged.append(correction)
             }
         }
-        if !newlyLearned.isEmpty {
-            onCorrectionsLearned?(newlyLearned, anchorRect)
+        return merged
+    }
+
+    private func clearPendingProposal(clearQueue: Bool = false) {
+        if clearQueue {
+            queuedProposals.removeAll()
         }
+        guard pendingProposal != nil else {
+            return
+        }
+        pendingProposal = nil
+        onPendingProposalCleared?()
     }
 
     /// 键盘来源只凭按键：回删了几格 + 用户重新上屏的词与拼音。
@@ -576,7 +803,7 @@ final class VoicePostCommitEditTracker {
 
     /// 语音子功能只在语音总开关开启后生效；纯设置判断，不访问任何客户端。
     func canLearn(for bundleIdentifier: String) -> Bool {
-        !IsSecureEventInputEnabled()
+        !secureInputProvider()
             && settings.aiEnabled
             && settings.voiceEnabled
             && settings.voiceAutoLearnCorrectionsEnabled

@@ -290,8 +290,11 @@ extension PrivacyCenterWindowController {
         let learnedCorrections = settings.voiceLearnedCorrections
         voiceClearLearnedCorrectionsButton.isEnabled = !learnedCorrections.isEmpty
         if learnedCorrections.isEmpty {
+            let autoConfirmSeconds = Int(
+                VoiceCorrectionPromptPanelController.defaultAutoConfirmSeconds
+            )
             voiceLearnedCorrectionsStatusLabel.stringValue =
-                "自动纠错映射：暂无（语音上屏后直接修改错字即可自动收录）"
+                "自动纠错映射：暂无（语音上屏后修改错字，悬浮提示 \(autoConfirmSeconds) 秒无操作自动收录）"
         } else {
             let preview = learnedCorrections
                 .sorted { $0.key < $1.key }

@@ -115,6 +115,7 @@ final class VoiceDictationRuntime {
 
     private let coordinator: VoiceDictationCoordinator
     private let panel = VoiceDictationPanelController()
+    private let correctionPromptPanel = VoiceCorrectionPromptPanelController()
     private let settings = RimeAISettingsStore.shared
     private let soundPlayer = VoiceSoundEffectsPlayer.shared
     private let audioMuter = VoiceSystemAudioMuter.shared
@@ -181,37 +182,56 @@ final class VoiceDictationRuntime {
         ))
         configureCallbacks(generation: nil)
         observeProcessState()
-        VoicePostCommitEditTracker.shared.onCorrectionsLearned = {
-            [weak self] corrections, anchorRect in
-            self?.presentLearnedCorrectionToast(
-                corrections: corrections,
-                anchorRect: anchorRect
-            )
-        }
+        Self.bindCorrectionPrompt(
+            tracker: VoicePostCommitEditTracker.shared,
+            promptPanel: correctionPromptPanel,
+            dictationPanel: panel
+        )
     }
 
-    private func presentLearnedCorrectionToast(
-        corrections: [VoiceLearnedCorrection],
-        anchorRect: NSRect
+    /// 连接上屏后纠错观察器、纠错悬浮提示与听写浮窗的协同回调。
+    /// 独立静态绑定入口便于单元测试直接验证真实生产接线（包含安全输入 fail-closed 与位置避让回弹）。
+    static func bindCorrectionPrompt(
+        tracker: VoicePostCommitEditTracker,
+        promptPanel: VoiceCorrectionPromptPanelController,
+        dictationPanel: VoiceDictationPanelController,
+        isSecureInput: @escaping () -> Bool = { IsSecureEventInputEnabled() }
     ) {
-        guard !corrections.isEmpty,
-              phase == .idle,
-              !isTransforming,
-              !isShowingPersistentCopy,
-              !IsSecureEventInputEnabled()
-        else {
-            return
+        tracker.onCorrectionsProposed = { [weak tracker, weak promptPanel, weak dictationPanel] proposal in
+            guard let tracker, let promptPanel else {
+                return
+            }
+            guard !proposal.corrections.isEmpty,
+                  !isSecureInput()
+            else {
+                if isSecureInput() {
+                    tracker.cancelForSecureInput()
+                } else {
+                    tracker.cancelPendingProposal(proposal)
+                }
+                return
+            }
+            let summary = VoiceCorrectionPromptPanelController.formattedSummary(
+                for: proposal.corrections
+            )
+            promptPanel.show(
+                message: summary,
+                anchorRect: proposal.anchorRect,
+                avoidingRect: dictationPanel?.visiblePanelFrame,
+                onConfirm: { [weak tracker] in
+                    tracker?.confirmPendingProposal(proposal)
+                },
+                onCancel: { [weak tracker] in
+                    tracker?.cancelPendingProposal(proposal)
+                }
+            )
         }
-        let summary = corrections
-            .prefix(2)
-            .map { "\($0.wrongText) → \($0.correctedText)" }
-            .joined(separator: "、")
-        panel.showTransientToast(
-            title: "已自动收录热词",
-            message: summary,
-            anchorRect: anchorRect,
-            durationSeconds: 2.0
-        )
+        tracker.onPendingProposalCleared = { [weak promptPanel] in
+            promptPanel?.hide()
+        }
+        dictationPanel.onVisibleFrameChanged = { [weak promptPanel] frame in
+            promptPanel?.repositionIfVisible(avoiding: frame)
+        }
     }
 
     var phase: VoiceDictationClientPhase {
@@ -426,6 +446,7 @@ final class VoiceDictationRuntime {
         audioMuter.restoreImmediately()
         coordinator.secureInputChanged(active: true)
         panel.hide()
+        correctionPromptPanel.hide()
         if activeOwner != nil {
             settings.record(.voiceCancelled)
             clearTarget(hidePanel: true)
@@ -1034,6 +1055,7 @@ final class VoiceDictationRuntime {
         cancelActiveTransform()
         audioMuter.restoreImmediately()
         panel.hide()
+        correctionPromptPanel.hide()
         if activeOwner === owner {
             settings.record(.voiceCancelled)
             clearTarget(hidePanel: true)
@@ -1075,6 +1097,7 @@ final class VoiceDictationRuntime {
         validationTimer?.cancel()
         validationTimer = nil
         panel.hide()
+        correctionPromptPanel.hide()
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -2341,8 +2364,11 @@ final class VoiceDictationRuntime {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self,
-                      !self.settings.voiceEnabled || !self.settings.aiEnabled
+                guard let self else {
+                    return
+                }
+                VoicePostCommitEditTracker.shared.revalidateLearningEligibility()
+                guard !self.settings.voiceEnabled || !self.settings.aiEnabled
                 else {
                     return
                 }
@@ -2351,9 +2377,20 @@ final class VoiceDictationRuntime {
                 }
                 self.audioMuter.restoreImmediately()
                 self.panel.hide()
+                self.correctionPromptPanel.hide()
             }
         }
-        observers = [retryObserver, settingsObserver]
+        let clearEphemeralObserver = NotificationCenter.default.addObserver(
+            forName: .rimeAIClearEphemeralData,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                VoicePostCommitEditTracker.shared.clearEphemeralData()
+                self?.correctionPromptPanel.hide()
+            }
+        }
+        observers = [retryObserver, settingsObserver, clearEphemeralObserver]
     }
 
     private func startValidationTimer() {

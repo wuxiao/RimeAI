@@ -234,9 +234,17 @@ final class VoiceDictationPanelController: NSObject {
     private var moveObserver: NSObjectProtocol?
     private var lastAnnouncement: String?
 
+    private var lastReportedVisibleFrame: NSRect?
+
     var isPersistentCopyVisible: Bool {
         persistentCopyText != nil && panel.isVisible
     }
+
+    var visiblePanelFrame: NSRect? {
+        panel.isVisible ? panel.frame : nil
+    }
+
+    var onVisibleFrameChanged: ((NSRect?) -> Void)?
 
     override init() {
         panel = VoiceDictationFloatingPanel(
@@ -790,6 +798,7 @@ final class VoiceDictationPanelController: NSObject {
         userMovedOrigin = nil
         sessionMaximumWidth = 0
         panel.orderOut(nil)
+        notifyVisibleFrameIfChanged(nil)
         dotHaloView.isHidden = true
         statusDotView.isHidden = true
         waveformContainerView.isHidden = true
@@ -1117,6 +1126,15 @@ final class VoiceDictationPanelController: NSObject {
         lastAnchorRect = anchorRect
         layoutAndResize(anchorRect: anchorRect, scroll: scroll)
         panel.orderFrontRegardless()
+        notifyVisibleFrameIfChanged(panel.frame)
+    }
+
+    private func notifyVisibleFrameIfChanged(_ frame: NSRect?) {
+        guard frame != lastReportedVisibleFrame else {
+            return
+        }
+        lastReportedVisibleFrame = frame
+        onVisibleFrameChanged?(frame)
     }
 
     private func refreshDynamicColors() {
@@ -1840,6 +1858,7 @@ final class VoiceDictationPanelController: NSObject {
         if panel.frame.origin != lastProgrammaticOrigin {
             userMovedOrigin = panel.frame.origin
         }
+        notifyVisibleFrameIfChanged(panel.frame)
     }
 
 #if DEBUG

@@ -404,9 +404,12 @@ extension PrivacyCenterWindowController {
             identifier: "settings.voice-phrasebook-hotwords",
             to: content
         )
+        let autoConfirmSeconds = Int(
+            VoiceCorrectionPromptPanelController.defaultAutoConfirmSeconds
+        )
         addVoiceCheckbox(
             voiceAutoLearnCorrectionsToggle,
-            title: "上屏后手动修改错字时自动修正并收录进热词与词典（仅匹配同音/近音或英文拼写纠错）",
+            title: "语音上屏后手动修改错字时悬浮提示收录进热词与纠错词典（\(autoConfirmSeconds) 秒无操作自动收录，可点 × 取消）",
             identifier: "settings.voice-auto-learn-corrections",
             to: content
         )

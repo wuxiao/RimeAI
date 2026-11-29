@@ -212,6 +212,11 @@ final class VoicePostCommitCorrectionLearnerTests: XCTestCase {
 
         XCTAssertTrue(store.voiceAutoLearnCorrectionsEnabled)
         XCTAssertTrue(store.voiceLearnedCorrections.isEmpty)
+        XCTAssertTrue(store.wouldRecordVoiceLearnedCorrection(
+            wrong: "八哥说",
+            corrected: "叭哥说",
+            hotword: "叭哥说"
+        ))
 
         let firstAdded = store.recordVoiceLearnedCorrection(
             wrong: "八哥说",
@@ -223,6 +228,11 @@ final class VoicePostCommitCorrectionLearnerTests: XCTestCase {
         XCTAssertEqual(store.voiceCustomHotwords.first, "叭哥说")
 
         // Duplicate record reports no change.
+        XCTAssertFalse(store.wouldRecordVoiceLearnedCorrection(
+            wrong: "八哥说",
+            corrected: "叭哥说",
+            hotword: "叭哥说"
+        ))
         let duplicate = store.recordVoiceLearnedCorrection(
             wrong: "八哥说",
             corrected: "叭哥说",
@@ -260,5 +270,155 @@ final class VoicePostCommitCorrectionLearnerTests: XCTestCase {
         store2.resetAllProductData()
         XCTAssertTrue(store2.voiceLearnedCorrections.isEmpty)
         XCTAssertTrue(store2.voiceCustomHotwords.isEmpty)
+    }
+
+    func testWouldRecordAndRefreshExistingVoiceLearnedCorrectionParity() throws {
+        let suiteName = "fun.wwcn.rimeai.tests.voice-learn-parity.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = RimeAISettingsStore(defaults: defaults)
+
+        // 无效候选：同词、空热词、非法键均不得提示也不得刷新。
+        for (wrong, corrected, hotword) in [
+            ("会话", "会话", "会话"),
+            ("会话", "绘画", " "),
+            ("a", "绘画", "绘画"),
+        ] {
+            XCTAssertFalse(store.wouldRecordVoiceLearnedCorrection(
+                wrong: wrong,
+                corrected: corrected,
+                hotword: hotword
+            ))
+            XCTAssertFalse(store.refreshExistingVoiceLearnedCorrection(
+                wrong: wrong,
+                corrected: corrected,
+                hotword: hotword
+            ))
+            XCTAssertFalse(store.recordVoiceLearnedCorrection(
+                wrong: wrong,
+                corrected: corrected,
+                hotword: hotword
+            ))
+        }
+
+        // 未收录条目：wouldRecord 为 true，refreshExisting 为 false。
+        XCTAssertTrue(store.wouldRecordVoiceLearnedCorrection(
+            wrong: "会话",
+            corrected: "绘画",
+            hotword: "绘画"
+        ))
+        XCTAssertFalse(store.refreshExistingVoiceLearnedCorrection(
+            wrong: "会话",
+            corrected: "绘画",
+            hotword: "绘画"
+        ))
+        XCTAssertTrue(store.recordVoiceLearnedCorrection(
+            wrong: "会话",
+            corrected: "绘画",
+            hotword: "绘画"
+        ))
+        XCTAssertTrue(store.recordVoiceLearnedCorrection(
+            wrong: "法子",
+            corrected: "筏子",
+            hotword: "筏子"
+        ))
+        XCTAssertEqual(store.voiceLearnedCorrectionsOrder, ["会话", "法子"])
+        XCTAssertEqual(store.voiceCustomHotwords.first, "筏子")
+
+        // 再次命中已收录条目：不需重新弹窗，但静默刷新 LRU 与热词置顶。
+        XCTAssertFalse(store.wouldRecordVoiceLearnedCorrection(
+            wrong: "会话",
+            corrected: "绘画",
+            hotword: "绘画"
+        ))
+        final class NotificationCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            var count: Int { lock.withLock { value } }
+        }
+        let settingsNotifications = NotificationCounter()
+        let observer = NotificationCenter.default.addObserver(
+            forName: .rimeAISettingsDidChange,
+            object: store,
+            queue: nil
+        ) { _ in
+            settingsNotifications.increment()
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        XCTAssertTrue(store.refreshExistingVoiceLearnedCorrection(
+            wrong: "会话",
+            corrected: "绘画",
+            hotword: "绘画"
+        ))
+        XCTAssertEqual(store.voiceLearnedCorrectionsOrder, ["法子", "会话"])
+        XCTAssertEqual(store.voiceCustomHotwords.first, "绘画")
+        XCTAssertEqual(settingsNotifications.count, 1)
+
+        // 连续再次刷新已处于最新且热词置顶的条目：走无操作早退路径，返回 true 且不重复发变更通知。
+        XCTAssertEqual(
+            store.evaluateOrRefreshVoiceLearnedCorrection(
+                wrong: "会话",
+                corrected: "绘画",
+                hotword: "绘画"
+            ),
+            .refreshedExisting
+        )
+        XCTAssertTrue(store.refreshExistingVoiceLearnedCorrection(
+            wrong: "会话",
+            corrected: "绘画",
+            hotword: "绘画"
+        ))
+        XCTAssertEqual(store.voiceLearnedCorrectionsOrder, ["法子", "会话"])
+        XCTAssertEqual(settingsNotifications.count, 1, "无变化早退不得重复发送设置变更通知")
+
+        // 防御性场景：若通过直接 setter 写入了冲突的反向映射，刷新已收录条目时应自动清理反向映射。
+        store.voiceLearnedCorrections = [
+            "会话": "绘画",
+            "绘画": "会话",
+        ]
+        let notificationsBeforeReverseCleanup = settingsNotifications.count
+        XCTAssertTrue(store.refreshExistingVoiceLearnedCorrection(
+            wrong: "会话",
+            corrected: "绘画",
+            hotword: "绘画"
+        ))
+        XCTAssertEqual(store.voiceLearnedCorrections["会话"], "绘画")
+        XCTAssertNil(store.voiceLearnedCorrections["绘画"])
+        XCTAssertEqual(settingsNotifications.count, notificationsBeforeReverseCleanup + 1)
+
+        // 反向映射仍视为需要收录。
+        XCTAssertTrue(store.wouldRecordVoiceLearnedCorrection(
+            wrong: "绘画",
+            corrected: "会话",
+            hotword: "会话"
+        ))
+        XCTAssertEqual(
+            store.evaluateOrRefreshVoiceLearnedCorrection(
+                wrong: "绘画",
+                corrected: "会话",
+                hotword: "会话"
+            ),
+            .needsConfirmation
+        )
+        XCTAssertFalse(store.refreshExistingVoiceLearnedCorrection(
+            wrong: "绘画",
+            corrected: "会话",
+            hotword: "会话"
+        ))
+
+        // 若热词被用户手动删掉，即便映射仍在，wouldRecord 仍返回 true。
+        store.voiceCustomHotwords = ["筏子"]
+        XCTAssertTrue(store.wouldRecordVoiceLearnedCorrection(
+            wrong: "会话",
+            corrected: "绘画",
+            hotword: "绘画"
+        ))
+        XCTAssertFalse(store.refreshExistingVoiceLearnedCorrection(
+            wrong: "会话",
+            corrected: "绘画",
+            hotword: "绘画"
+        ))
     }
 }

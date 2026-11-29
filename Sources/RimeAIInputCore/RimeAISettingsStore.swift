@@ -522,6 +522,7 @@ public final class RimeAISettingsStore: @unchecked Sendable {
 
     private let defaults: UserDefaults
     private let diagnosticsLock = NSLock()
+    private let voiceCorrectionsLock = NSLock()
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -813,7 +814,7 @@ public final class RimeAISettingsStore: @unchecked Sendable {
         }
     }
 
-    /// 语音上屏后，在短窗口内监听用户对错字的手动修正并自动收录进热词与纠错词典。
+    /// 语音上屏后，在短窗口内监听用户对错字的手动修正，经悬浮提示确认或倒计时自动收录进热词与纠错词典。
     /// 默认开启；在 strict 上下文策略或安全输入下自动 fail-closed。
     public var voiceAutoLearnCorrectionsEnabled: Bool {
         get {
@@ -904,6 +905,123 @@ public final class RimeAISettingsStore: @unchecked Sendable {
         )
     }
 
+    public enum VoiceLearnedCorrectionEvaluation: Equatable, Sendable {
+        case needsConfirmation
+        case refreshedExisting
+        case invalid
+    }
+
+    private func normalizedVoiceLearnedCorrectionCandidate(
+        wrong: String,
+        corrected: String,
+        hotword: String
+    ) -> (wrong: String, corrected: String, hotword: String)? {
+        guard let normalizedHotword = Self.normalizedVoiceCustomHotwords([hotword]).first,
+              let normalizedCorrected = Self.normalizedVoiceCustomHotwords([corrected]).first
+        else {
+            return nil
+        }
+        let normalizedWrong = wrong
+            .precomposedStringWithCompatibilityMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidVoiceCorrectionKey(normalizedWrong),
+              normalizedWrong != normalizedCorrected
+        else {
+            return nil
+        }
+        return (normalizedWrong, normalizedCorrected, normalizedHotword)
+    }
+
+    /// 单次归一化 + 加锁判定候选纠错：
+    /// - `.invalid`: 候选无效；
+    /// - `.needsConfirmation`: 有效且尚未完整收录（需悬浮提示确认）；
+    /// - `.refreshedExisting`: 原本已完整收录，静默刷新 LRU 与热词置顶（无变化时不发通知）。
+    @discardableResult
+    public func evaluateOrRefreshVoiceLearnedCorrection(
+        wrong: String,
+        corrected: String,
+        hotword: String
+    ) -> VoiceLearnedCorrectionEvaluation {
+        var shouldNotify = false
+        let result: VoiceLearnedCorrectionEvaluation = voiceCorrectionsLock.withLock {
+            guard let candidate = normalizedVoiceLearnedCorrectionCandidate(
+                wrong: wrong,
+                corrected: corrected,
+                hotword: hotword
+            ) else {
+                return .invalid
+            }
+            var corrections = voiceLearnedCorrections
+            let hadExactMapping = corrections[candidate.wrong] == candidate.corrected
+            var hotwords = voiceCustomHotwords
+            let hadHotword = hotwords.contains(candidate.hotword)
+            guard hadExactMapping && hadHotword else {
+                return .needsConfirmation
+            }
+            // 防御性清理可能通过直接 setter 写入的冲突反向映射。
+            let hadReverseMapping = corrections[candidate.corrected] == candidate.wrong
+            let alreadyNewestCorrection = storedVoiceLearnedCorrectionsOrder.last == candidate.wrong
+            let alreadyTopHotword = hotwords.first == candidate.hotword
+            guard hadReverseMapping || !alreadyNewestCorrection || !alreadyTopHotword else {
+                return .refreshedExisting
+            }
+            if hadReverseMapping {
+                corrections.removeValue(forKey: candidate.corrected)
+            }
+            hotwords.removeAll { $0 == candidate.hotword }
+            hotwords.insert(candidate.hotword, at: 0)
+            hotwords = Self.normalizedVoiceCustomHotwords(hotwords)
+            writeVoiceLearnedCorrections(
+                corrections,
+                baseOrder: storedVoiceLearnedCorrectionsOrder,
+                promoting: candidate.wrong
+            )
+            defaults.set(hotwords, forKey: Keys.voiceCustomHotwords)
+            shouldNotify = true
+            return .refreshedExisting
+        }
+        if shouldNotify {
+            notifySettingsChanged()
+        }
+        return result
+    }
+
+    /// 判断一条候选纠错是否有效且尚未被收录（即确认后会实际新增或更新纠错映射或热词）。
+    public func wouldRecordVoiceLearnedCorrection(
+        wrong: String,
+        corrected: String,
+        hotword: String
+    ) -> Bool {
+        voiceCorrectionsLock.withLock {
+            guard let candidate = normalizedVoiceLearnedCorrectionCandidate(
+                wrong: wrong,
+                corrected: corrected,
+                hotword: hotword
+            ) else {
+                return false
+            }
+            let hadExactMapping = voiceLearnedCorrections[candidate.wrong] == candidate.corrected
+            let hadHotword = voiceCustomHotwords.contains(candidate.hotword)
+            return !hadExactMapping || !hadHotword
+        }
+    }
+
+    /// 对已经收录过的有效纠错静默刷新 LRU 顺序与热词置顶，避免重复弹窗但保留高频词的保活能力。
+    /// 返回 true 表示候选有效且原本已收录（调用方可继续强化短语库频次）；
+    /// 返回 false 表示候选无效或尚未完整收录。
+    @discardableResult
+    public func refreshExistingVoiceLearnedCorrection(
+        wrong: String,
+        corrected: String,
+        hotword: String
+    ) -> Bool {
+        evaluateOrRefreshVoiceLearnedCorrection(
+            wrong: wrong,
+            corrected: corrected,
+            hotword: hotword
+        ) == .refreshedExisting
+    }
+
     /// 记录一条用户上屏后修正学到的词条：
     /// 1. 写入 `wrong -> corrected` 确定性纠错映射（同时清理可能冲突的反向旧映射）；
     /// 2. 将 `hotword` 置顶收录进 `voiceCustomHotwords`（上限 128 条）。
@@ -914,47 +1032,49 @@ public final class RimeAISettingsStore: @unchecked Sendable {
         corrected: String,
         hotword: String
     ) -> Bool {
-        guard let normalizedHotword = Self.normalizedVoiceCustomHotwords([hotword]).first,
-              let normalizedCorrected = Self.normalizedVoiceCustomHotwords([corrected]).first
-        else {
-            return false
-        }
-        let normalizedWrong = wrong
-            .precomposedStringWithCompatibilityMapping
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Self.isValidVoiceCorrectionKey(normalizedWrong),
-              normalizedWrong != normalizedCorrected
-        else {
-            return false
-        }
+        let outcome: (recorded: Bool, didWrite: Bool) = voiceCorrectionsLock.withLock {
+            guard let candidate = normalizedVoiceLearnedCorrectionCandidate(
+                wrong: wrong,
+                corrected: corrected,
+                hotword: hotword
+            ) else {
+                return (false, false)
+            }
+            let normalizedWrong = candidate.wrong
+            let normalizedCorrected = candidate.corrected
+            let normalizedHotword = candidate.hotword
 
-        var corrections = voiceLearnedCorrections
-        let hadExactMapping = corrections[normalizedWrong] == normalizedCorrected
-        // Remove stale reverse mapping if user corrected back the other way.
-        if corrections[normalizedCorrected] == normalizedWrong {
-            corrections.removeValue(forKey: normalizedCorrected)
-        }
-        corrections[normalizedWrong] = normalizedCorrected
+            var corrections = voiceLearnedCorrections
+            let hadExactMapping = corrections[normalizedWrong] == normalizedCorrected
+            // Remove stale reverse mapping if user corrected back the other way.
+            if corrections[normalizedCorrected] == normalizedWrong {
+                corrections.removeValue(forKey: normalizedCorrected)
+            }
+            corrections[normalizedWrong] = normalizedCorrected
 
-        var hotwords = voiceCustomHotwords
-        let hadHotword = hotwords.contains(normalizedHotword)
-        hotwords.removeAll { $0 == normalizedHotword }
-        hotwords.insert(normalizedHotword, at: 0)
-        hotwords = Self.normalizedVoiceCustomHotwords(hotwords)
+            var hotwords = voiceCustomHotwords
+            let hadHotword = hotwords.contains(normalizedHotword)
+            hotwords.removeAll { $0 == normalizedHotword }
+            hotwords.insert(normalizedHotword, at: 0)
+            hotwords = Self.normalizedVoiceCustomHotwords(hotwords)
 
-        // 新学到的词条标记为最新：超出 128 条时淘汰的是最旧的词条，
-        // 这条新修正一定保留。
-        writeVoiceLearnedCorrections(
-            corrections,
-            baseOrder: storedVoiceLearnedCorrectionsOrder,
-            promoting: normalizedWrong
-        )
-        if !hadHotword {
-            noteLearnedVoiceHotword(normalizedHotword)
+            // 新学到的词条标记为最新：超出 128 条时淘汰的是最旧的词条，
+            // 这条新修正一定保留。
+            writeVoiceLearnedCorrections(
+                corrections,
+                baseOrder: storedVoiceLearnedCorrectionsOrder,
+                promoting: normalizedWrong
+            )
+            if !hadHotword {
+                noteLearnedVoiceHotword(normalizedHotword)
+            }
+            defaults.set(hotwords, forKey: Keys.voiceCustomHotwords)
+            return (!hadExactMapping || !hadHotword, true)
         }
-        defaults.set(hotwords, forKey: Keys.voiceCustomHotwords)
-        notifySettingsChanged()
-        return !hadExactMapping || !hadHotword
+        if outcome.didWrite {
+            notifySettingsChanged()
+        }
+        return outcome.recorded
     }
 
     /// 记下一条由学习自动收录的热词；已在用户列表里的词条不标记。

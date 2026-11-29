@@ -281,6 +281,7 @@ extension RimeAIInputController {
 
     func clearEphemeralData() {
         cancelVoiceDictation()
+        VoicePostCommitEditTracker.shared.clearEphemeralData()
         voiceHotwordAdmission.clear()
         phrasebookEnglishTokensGeneration &+= 1
         phrasebookEnglishTokens = []
