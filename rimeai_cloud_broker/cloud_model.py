@@ -24,15 +24,81 @@ from .decision_journal import DecisionJournal
 from .profile import DOMAIN_PATTERN, ProfileStore, StyleProfile
 
 LOCAL_ENDPOINT = "http://localhost:11434/v1"
-# Official Zhipu Coding Plan, direct connection (product decision
-# 2026-10-12): replaces the local Ollama endpoint. The Swift client
-# compares this string byte for byte against
-# RimeAICloudConfiguration.endpoint, so the two stay frozen together.
-ENDPOINT = "https://open.bigmodel.cn/api/coding/paas/v4"
-PROVIDER = "Zhipu Coding Plan (direct)"
+GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com"
+OPENAI_ENDPOINT = "https://api.openai.com/v1"
+ANTHROPIC_ENDPOINT = "https://api.anthropic.com"
+ZHIPU_ENDPOINT = "https://open.bigmodel.cn/api/coding/paas/v4"
+
+PROVIDER_TYPES = frozenset({"gemini", "openai", "anthropic"})
+DEFAULT_PROVIDER_TYPE = "gemini"
+
+ENDPOINT = GEMINI_ENDPOINT
+PROVIDER = "Google Gemini"
 ALLOWED_MODELS = {
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
     "glm-5.3-flash",
+    "gpt-4o-mini",
+    "claude-haiku-4-5",
 }
+
+_MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+
+
+def is_valid_model_id(value: Any) -> bool:
+    return isinstance(value, str) and _MODEL_ID_PATTERN.fullmatch(value) is not None
+
+
+def is_valid_provider_type(value: Any) -> bool:
+    return isinstance(value, str) and value in PROVIDER_TYPES
+
+
+def is_valid_endpoint(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip().rstrip("/")
+    if not stripped or len(stripped.encode("utf-8")) > 512:
+        return False
+    parsed = urlsplit(stripped)
+    if parsed.scheme == "https" and bool(parsed.netloc):
+        return True
+    if parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    return False
+
+
+def infer_provider_type(
+    provider_type: Any = None,
+    endpoint: Any = None,
+    model_id: Any = None,
+) -> str:
+    if isinstance(provider_type, str) and provider_type in PROVIDER_TYPES:
+        return provider_type
+    if isinstance(endpoint, str):
+        lowered = endpoint.lower()
+        if "generativelanguage.googleapis.com" in lowered:
+            return "gemini"
+        if "anthropic.com" in lowered:
+            return "anthropic"
+        if lowered:
+            return "openai"
+    if isinstance(model_id, str):
+        lowered_model = model_id.lower()
+        if lowered_model.startswith("gemini"):
+            return "gemini"
+        if lowered_model.startswith("claude"):
+            return "anthropic"
+    return DEFAULT_PROVIDER_TYPE
+
+
+def default_endpoint_for_provider(provider_type: str) -> str:
+    if provider_type == "gemini":
+        return GEMINI_ENDPOINT
+    if provider_type == "anthropic":
+        return ANTHROPIC_ENDPOINT
+    return OPENAI_ENDPOINT
 # Generation is the only inference contract: the model composes from
 # pinyin and recent_context (product decision 2026-10-12): composition
 # quality is the model's job (rules in the system message), and the user
@@ -84,9 +150,7 @@ CONTINUATION_MAX_TAIL_OVERLAP = 3
 # (Task 2.5, 10 fixed contexts). The allowlist follows the inference
 # model to the direct endpoint; the smoke gate must be re-run before
 # trusting the echo numbers again.
-CONTINUATION_ALLOWED_MODELS = {
-    "glm-5.3-flash",
-}
+CONTINUATION_ALLOWED_MODELS = ALLOWED_MODELS
 VOICE_TRANSFORM_ALLOWED_MODELS = ALLOWED_MODELS
 VOICE_TRANSFORM_MAX_INPUT_CHARS = 20000
 VOICE_TRANSFORM_MAX_OUTPUT_CHARS = 30000
@@ -541,16 +605,22 @@ class CloudModelClient:
         *,
         api_key_loader: Callable[[], str] | None = None,
         endpoint: str = ENDPOINT,
+        provider_type: str | None = None,
         decision_journal: DecisionJournal | None = None,
         profile_store: ProfileStore | None = None,
         domain_resolver: Callable[[str], str] | None = None,
     ) -> None:
-        if endpoint.rstrip("/") != ENDPOINT:
-            raise ValueError("the cloud endpoint is fixed by the product contract")
+        normalized_endpoint = endpoint.strip().rstrip("/")
+        if not is_valid_endpoint(normalized_endpoint):
+            raise ValueError("cloud endpoint must be https or localhost")
         self._api_key_loader = api_key_loader
         self._api_key: str | None = None
         self._api_key_lock = Lock()
-        self._endpoint = ENDPOINT
+        self._endpoint = normalized_endpoint
+        self._provider_type = infer_provider_type(
+            provider_type=provider_type,
+            endpoint=normalized_endpoint,
+        )
         self.decision_journal = decision_journal
         self._profile_store = profile_store
         self._domain_resolver = domain_resolver
@@ -630,8 +700,8 @@ class CloudModelClient:
     def rank(self, cloud_request: dict[str, Any]) -> dict[str, Any]:
         started = monotonic()
         model_id = cloud_request["model_id"]
-        if model_id not in ALLOWED_MODELS:
-            raise CloudBrokerError("model is not in the frozen allowlist")
+        if not is_valid_model_id(model_id):
+            raise CloudBrokerError("model is not valid")
         # Generation is the only inference contract: the model composes
         # from pinyin and context, and local synthesis applies structural
         # gates only (product decision 2026-10-12; single-policy follow-up
@@ -729,52 +799,32 @@ class CloudModelClient:
             prompt["segments"] = segments
         if style_hints:
             prompt["style_profile"] = style_hints
-        messages: list[dict[str, str]] = [
-            {
-                "role": "system",
-                "content": system_content,
-            },
-            {
-                "role": "user",
-                "content": json.dumps(
-                    prompt,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            },
-        ]
-        payload = {
-            "model": model_id,
-            "messages": messages,
-            # OpenAI-compatible /chat/completions shape. GLM 5.3 thinks
-            # by default and burns the whole max_tokens budget on
-            # reasoning with empty content; reasoning_effort is not
-            # honored by the direct endpoint — thinking.type=disabled is
-            # the only working switch (measured 2026-10-12).
-            "temperature": 0,
-            "max_tokens": max_tokens,
-            "thinking": {"type": "disabled"},
-        }
         api_key = self._resolve_api_key(cloud_request)
+        provider_type, endpoint = self._resolve_provider_and_endpoint(
+            cloud_request,
+            model_id=model_id,
+        )
         remaining = (
             cloud_request["deadline_ms"] / 1000 - (monotonic() - started) - 0.025
         )
         if remaining < 0.05:
             raise CloudBrokerError("cloud deadline expired before network send")
-        response = self._post_json(
-            "/chat/completions",
-            payload,
+        content, finish_reason = self._chat_completion(
+            model_id=model_id,
+            system_prompt=system_content,
+            user_content=json.dumps(
+                prompt,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            temperature=0,
+            max_tokens=max_tokens,
             timeout=remaining,
             api_key=api_key,
+            provider_type=provider_type,
+            endpoint=endpoint,
         )
-        choice = _first_choice(response)
-        try:
-            content = choice["message"]["content"]
-        except (KeyError, TypeError) as exc:
-            raise CloudBrokerError("cloud returned invalid structured output") from exc
-        if not isinstance(content, str):
-            raise CloudBrokerError("cloud returned invalid structured output")
-        if choice.get("finish_reason") == "length":
+        if finish_reason == "length":
             # Runaway output truncated at max_tokens: not a service error,
             # just no usable composition. Abstain locally instead of burning
             # the client's cloud-error budget on keyboard mashing.
@@ -847,64 +897,47 @@ class CloudModelClient:
     def rank_continuation(self, cloud_request: dict[str, Any]) -> dict[str, Any]:
         started = monotonic()
         model_id = cloud_request["model_id"]
-        if model_id not in CONTINUATION_ALLOWED_MODELS:
-            raise CloudBrokerError("model is not in the continuation allowlist")
+        if not is_valid_model_id(model_id):
+            raise CloudBrokerError("model is not valid")
         context = cloud_request["recent_context"]
-        # Unlike the inference path (where context steers a pinyin-bound
-        # composition), context IS the task here: post-commit continuation
-        # asks what follows the committed text, so the prompt must carry
-        # it. Same one-exchange shape as the inference path (product
-        # decision 2026-10-12): the system message defines the JSON
-        # output contract, the user message is the context alone —
-        # history snippets stay out of the prompt.
+        system_prompt = (
+            "你是中文续写助手。用户给出刚上屏的中文文本，你输出"
+            "紧接其后的下一短语。要求：\n"
+            "1. 生成的短语必须是同一段文本/同一首诗中逐字紧接的"
+            "下一句，绝不能输出其他作品里的相似句子。\n"
+            "2. 记不准或没有把握时，宁可不猜：输出 "
+            '{"generated_text":null,"confidence":null}。\n'
+            "3. 短语为 2-16 个汉字；若该短语在原文中以标点"
+            "收尾，可在末尾保留一个中文标点（。，？！；：）。"
+            "除末尾这一个标点外，不得含任何标点、数字、字母。\n"
+            "只输出一个 JSON 对象。"
+        )
         user_content = context
-        payload = {
-            "model": model_id,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "你是中文续写助手。用户给出刚上屏的中文文本，你输出"
-                        "紧接其后的下一短语。要求：\n"
-                        "1. 生成的短语必须是同一段文本/同一首诗中逐字紧接的"
-                        "下一句，绝不能输出其他作品里的相似句子。\n"
-                        "2. 记不准或没有把握时，宁可不猜：输出 "
-                        '{"generated_text":null,"confidence":null}。\n'
-                        "3. 短语为 2-16 个汉字；若该短语在原文中以标点"
-                        "收尾，可在末尾保留一个中文标点（。，？！；：）。"
-                        "除末尾这一个标点外，不得含任何标点、数字、字母。\n"
-                        "只输出一个 JSON 对象。"
-                    ),
-                },
-                {"role": "user", "content": user_content},
-            ],
-            # See rank(): OpenAI-compatible /chat/completions shape with
-            # thinking disabled — same budget rule as the inference path.
-            "temperature": 0,
-            "max_tokens": 64,
-            "thinking": {"type": "disabled"},
-        }
         api_key = self._resolve_api_key(cloud_request)
+        provider_type, endpoint = self._resolve_provider_and_endpoint(
+            cloud_request,
+            model_id=model_id,
+        )
         remaining = (
             cloud_request["deadline_ms"] / 1000 - (monotonic() - started) - 0.025
         )
         if remaining < 0.05:
             raise CloudBrokerError("cloud deadline expired before network send")
-        response = self._post_json(
-            "/chat/completions",
-            payload,
+        content, finish_reason = self._chat_completion(
+            model_id=model_id,
+            system_prompt=system_prompt,
+            user_content=user_content,
+            temperature=0,
+            max_tokens=64,
             timeout=remaining,
             api_key=api_key,
+            provider_type=provider_type,
+            endpoint=endpoint,
         )
-        choice = _first_choice(response)
-        try:
-            content = choice["message"]["content"]
-        except (KeyError, TypeError) as exc:
-            raise CloudBrokerError("cloud returned invalid structured output") from exc
         try:
             decision = _first_json_object(content)
         except CloudBrokerError:
-            if choice.get("finish_reason") == "length":
+            if finish_reason == "length":
                 # Same runaway-output rule as rank(): a truncated echo is
                 # "no suggestion", not a service error.
                 return self._validate_continuation_decision({}, context=context)
@@ -917,8 +950,8 @@ class CloudModelClient:
     ) -> dict[str, Any]:
         started = monotonic()
         model_id = cloud_request["model_id"]
-        if model_id not in VOICE_TRANSFORM_ALLOWED_MODELS:
-            raise CloudBrokerError("model is not in the voice-transform allowlist")
+        if not is_valid_model_id(model_id):
+            raise CloudBrokerError("model is not valid")
         system_prompt = _voice_transform_system_prompt(cloud_request)
         source_text, hotwords = _voice_transform_input(cloud_request)
         task = cloud_request["task"]
@@ -955,49 +988,37 @@ class CloudModelClient:
             prompt["recent_context"] = recent_context
         if style_hints:
             prompt["style_profile"] = style_hints
-        payload = {
-            "model": model_id,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        prompt,
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    ),
-                },
-            ],
-            "temperature": 0.1,
-            # Scales with the dictation; see voice_transform_max_tokens.
-            "max_tokens": voice_transform_max_tokens(len(source_text)),
-            "thinking": {"type": "disabled"},
-        }
         api_key = self._resolve_api_key(cloud_request)
+        provider_type, endpoint = self._resolve_provider_and_endpoint(
+            cloud_request,
+            model_id=model_id,
+        )
         remaining = (
             cloud_request["deadline_ms"] / 1000 - (monotonic() - started) - 0.025
         )
         if remaining < 0.05:
             raise CloudBrokerError("cloud deadline expired before network send")
-        response = self._post_json(
-            "/chat/completions",
-            payload,
+        content, finish_reason = self._chat_completion(
+            model_id=model_id,
+            system_prompt=system_prompt,
+            user_content=json.dumps(
+                prompt,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            temperature=0.1,
+            max_tokens=voice_transform_max_tokens(len(source_text)),
             timeout=remaining,
             api_key=api_key,
+            provider_type=provider_type,
+            endpoint=endpoint,
         )
-        choice = _first_choice(response)
-        if choice.get("finish_reason") == "length":
+        if finish_reason == "length":
             # The model spent the whole output budget: what came back is
             # the first half of a polished or translated dictation.
             # Returning it would silently drop the user's speech, so this
             # is a clean error — the client then keeps its local fallback.
             raise CloudBrokerError("cloud voice transform output was truncated")
-        try:
-            content = choice["message"]["content"]
-        except (KeyError, TypeError) as exc:
-            raise CloudBrokerError("cloud returned invalid structured output") from exc
-        if not isinstance(content, str):
-            raise CloudBrokerError("cloud returned non-string voice transform output")
         # Tolerate accidental JSON wrapper {"text": "..."}
         stripped = content.strip()
         if stripped.startswith("{") and stripped.endswith("}"):
@@ -1215,6 +1236,158 @@ class CloudModelClient:
             "reason": reason,
         }
 
+    def _resolve_provider_and_endpoint(
+        self,
+        cloud_request: dict[str, Any],
+        *,
+        model_id: str,
+    ) -> tuple[str, str]:
+        raw_provider = cloud_request.get("provider_type")
+        raw_endpoint = cloud_request.get("endpoint")
+        if raw_endpoint is not None:
+            if not is_valid_endpoint(raw_endpoint):
+                raise CloudBrokerError("cloud endpoint is invalid")
+            endpoint = str(raw_endpoint).strip().rstrip("/")
+        else:
+            endpoint = None
+        provider_type = infer_provider_type(
+            provider_type=raw_provider,
+            endpoint=endpoint,
+            model_id=model_id,
+        )
+        if endpoint is None:
+            if provider_type == self._provider_type:
+                endpoint = self._endpoint
+            else:
+                endpoint = default_endpoint_for_provider(provider_type)
+        return provider_type, endpoint
+
+    def _chat_completion(
+        self,
+        *,
+        model_id: str,
+        system_prompt: str,
+        user_content: str,
+        temperature: float,
+        max_tokens: int,
+        timeout: float,
+        api_key: str,
+        provider_type: str,
+        endpoint: str,
+    ) -> tuple[str, str | None]:
+        if provider_type == "gemini":
+            payload: dict[str, Any] = {
+                "systemInstruction": {
+                    "parts": [{"text": system_prompt}],
+                },
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [{"text": user_content}],
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": temperature,
+                    "maxOutputTokens": max_tokens,
+                },
+            }
+            path = f"/v1beta/models/{model_id}:generateContent"
+            response = self._post_json(
+                path,
+                payload,
+                timeout=timeout,
+                api_key=api_key,
+                endpoint=endpoint,
+                headers_override={
+                    "x-goog-api-key": api_key,
+                    "Content-Type": "application/json",
+                    "User-Agent": "RimeAI-CloudBroker/1.0",
+                },
+            )
+            candidates = response.get("candidates")
+            if not isinstance(candidates, list) or not candidates:
+                raise CloudBrokerError("cloud returned no candidates")
+            first = candidates[0]
+            if not isinstance(first, dict):
+                raise CloudBrokerError("cloud returned invalid candidate")
+            parts = (first.get("content") or {}).get("parts") or []
+            if not isinstance(parts, list):
+                raise CloudBrokerError("cloud returned invalid structured output")
+            text_parts = [
+                p.get("text", "")
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            ]
+            content = "".join(text_parts)
+            raw_finish = first.get("finishReason")
+            finish_reason = "length" if raw_finish == "MAX_TOKENS" else raw_finish
+            return content, finish_reason
+
+        if provider_type == "anthropic":
+            payload = {
+                "model": model_id,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_content}],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            path = "/v1/messages" if not endpoint.endswith("/v1") else "/messages"
+            response = self._post_json(
+                path,
+                payload,
+                timeout=timeout,
+                api_key=api_key,
+                endpoint=endpoint,
+                headers_override={
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                    "User-Agent": "RimeAI-CloudBroker/1.0",
+                },
+            )
+            blocks = response.get("content")
+            if not isinstance(blocks, list):
+                raise CloudBrokerError("cloud returned invalid structured output")
+            text_parts = [
+                b.get("text", "")
+                for b in blocks
+                if isinstance(b, dict)
+                and b.get("type") == "text"
+                and isinstance(b.get("text"), str)
+            ]
+            content = "".join(text_parts)
+            raw_stop = response.get("stop_reason")
+            finish_reason = "length" if raw_stop == "max_tokens" else raw_stop
+            return content, finish_reason
+
+        # Default: OpenAI-compatible /chat/completions
+        payload = {
+            "model": model_id,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if "bigmodel.cn" in endpoint.lower() or model_id.lower().startswith("glm"):
+            payload["thinking"] = {"type": "disabled"}
+        response = self._post_json(
+            "/chat/completions",
+            payload,
+            timeout=timeout,
+            api_key=api_key,
+            endpoint=endpoint,
+        )
+        choice = _first_choice(response)
+        try:
+            content = choice["message"]["content"]
+        except (KeyError, TypeError) as exc:
+            raise CloudBrokerError("cloud returned invalid structured output") from exc
+        if not isinstance(content, str):
+            raise CloudBrokerError("cloud returned invalid structured output")
+        return content, choice.get("finish_reason")
+
     def post_json(
         self,
         path: str,
@@ -1234,20 +1407,18 @@ class CloudModelClient:
         *,
         timeout: float,
         api_key: str | None = None,
+        endpoint: str | None = None,
+        headers_override: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         encoded = json.dumps(
             payload,
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
-        url = self._endpoint + path
-        # Scheme allowlist (audited): https for the cloud endpoint, or
-        # the explicit local Ollama endpoint. urlsplit lowercases the
-        # scheme, so a mixed-case prefix cannot slip past a startswith
-        # check; redirects are still refused by _RejectRedirects below.
-        scheme = urlsplit(url).scheme
-        if scheme != "https" and self._endpoint != LOCAL_ENDPOINT:
-            raise CloudBrokerError("cloud requests must stay on https")
+        base_endpoint = (endpoint or self._endpoint).strip().rstrip("/")
+        if not is_valid_endpoint(base_endpoint):
+            raise CloudBrokerError("cloud requests must stay on https or localhost")
+        url = base_endpoint + path
         if _debug_enabled():
             # Metadata-only by default (P2-9): request/response bodies
             # contain the user's typed pinyin and context (plaintext),
@@ -1257,10 +1428,7 @@ class CloudModelClient:
             sys.stderr.write(f"[cloud-debug] -> {path} bytes={len(encoded)}\n")
             if _debug_payload_enabled():
                 sys.stderr.write(_debug_payload_line("->", path, encoded))
-        headers = {
-            # The direct endpoint authenticates with this header; the
-            # local Ollama endpoint ignores it — the credential
-            # contract is unchanged for the client.
+        headers = headers_override or {
             "Authorization": f"Bearer {api_key or self._current_api_key()}",
             "Content-Type": "application/json",
             "User-Agent": "RimeAI-CloudBroker/1.0",

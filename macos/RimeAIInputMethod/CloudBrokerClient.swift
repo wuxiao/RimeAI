@@ -92,21 +92,21 @@ final class CloudBrokerClient: @unchecked Sendable {
         let capabilities: [String]
 
         var isCompatible: Bool {
-            // 模型集不再要求包含客户端已知的全部模型：旧 broker 只
-            // 报 glm-5.3 时握手仍应通过，模型选择交给
-            // `resolvedModelID(for:)` 协商回落。
-            schemaVersion == 1
+            let capSet = Set(capabilities)
+            let supportsMultiProvider = capSet.contains("multi-provider")
+            let endpointMatches = supportsMultiProvider
+                || endpoint == RimeAICloudConfiguration.endpoint.absoluteString
+            return schemaVersion == 1
                 && type == "hello"
                 && status == "ok"
-                && endpoint
-                    == RimeAICloudConfiguration.endpoint.absoluteString
+                && endpointMatches
                 && !models.isEmpty
                 && Set([
                     "candidate-id-only",
                     "cancel",
                     "latest-request-wins",
                     "history-generation",
-                ]).isSubset(of: Set(capabilities))
+                ]).isSubset(of: capSet)
         }
 
         enum CodingKeys: String, CodingKey {
@@ -338,6 +338,9 @@ final class CloudBrokerClient: @unchecked Sendable {
     /// selections return the preference unchanged.
     func resolvedModelID(for preferredModelID: String) -> String {
         queue.sync {
+            if serverCapabilities.contains("multi-provider") {
+                return preferredModelID
+            }
             guard !availableModels.isEmpty,
                   !availableModels.contains(preferredModelID)
             else {
@@ -615,10 +618,12 @@ private extension CloudBrokerClient {
 // MARK: - 请求编码（internal，供单测直接验证线格式）
 
 extension CloudBrokerClient {
-    /// 请求体 + api_key 的 NDJSON 行：推断与续写请求共用。
+    /// 请求体 + api_key + provider_type + endpoint 的 NDJSON 行：推断与续写请求共用。
     func encodeLine<T: Encodable>(
         _ value: T,
-        apiKey: String
+        apiKey: String,
+        providerType: RimeAICloudProviderType = RimeAISettingsStore.shared.cloudProviderType,
+        endpoint: String = RimeAISettingsStore.shared.cloudEndpoint
     ) -> Data? {
         guard let encoded = try? encoder.encode(value),
               var object = try? JSONSerialization.jsonObject(
@@ -628,6 +633,8 @@ extension CloudBrokerClient {
             return nil
         }
         object["api_key"] = apiKey
+        object["provider_type"] = providerType.rawValue
+        object["endpoint"] = endpoint
         guard var data = try? JSONSerialization.data(
             withJSONObject: object,
             options: [.sortedKeys]

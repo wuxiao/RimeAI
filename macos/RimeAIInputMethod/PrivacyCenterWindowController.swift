@@ -37,7 +37,9 @@ final class PrivacyCenterWindowController: NSObject, NSMenuItemValidation {
         action: nil
     )
     let contextPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    let cloudModelPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let cloudProviderPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let cloudEndpointField = NSTextField(string: "")
+    let cloudModelComboBox = NSComboBox(frame: .zero)
     let apiKeyField = NSSecureTextField()
     let cloudStatusLabel = NSTextField(labelWithString: "")
     let historyStatusLabel = NSTextField(labelWithString: "")

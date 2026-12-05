@@ -40,23 +40,61 @@ extension PrivacyCenterWindowController {
         cloudStatusLabel.setAccessibilityLabel("云增强状态")
         cloudStack.addArrangedSubview(cloudStatusLabel)
 
+        let providerRow = NSStackView()
+        providerRow.orientation = .horizontal
+        providerRow.spacing = 10
+        providerRow.addArrangedSubview(label("接口协议"))
+        cloudProviderPopup.addItems(
+            withTitles: RimeAICloudProviderType.allCases.map(\.displayName)
+        )
+        cloudProviderPopup.target = self
+        cloudProviderPopup.action = #selector(cloudProviderChanged(_:))
+        cloudProviderPopup.identifier = NSUserInterfaceItemIdentifier(
+            "settings.cloud-provider"
+        )
+        cloudProviderPopup.setAccessibilityLabel("云端接口协议")
+        providerRow.addArrangedSubview(cloudProviderPopup)
+        cloudStack.addArrangedSubview(providerRow)
+
+        let endpointRow = NSStackView()
+        endpointRow.orientation = .horizontal
+        endpointRow.spacing = 10
+        endpointRow.addArrangedSubview(label("API Endpoint"))
+        cloudEndpointField.placeholderString = RimeAICloudConfiguration.defaultProviderType.defaultEndpoint
+        cloudEndpointField.target = self
+        cloudEndpointField.action = #selector(cloudEndpointChanged(_:))
+        cloudEndpointField.identifier = NSUserInterfaceItemIdentifier(
+            "settings.cloud-endpoint"
+        )
+        cloudEndpointField.setAccessibilityLabel("云端 API Endpoint")
+        endpointRow.addArrangedSubview(cloudEndpointField)
+        cloudStack.addArrangedSubview(endpointRow)
+        endpointRow.widthAnchor.constraint(
+            equalTo: cloudStack.widthAnchor
+        ).isActive = true
+
         let modelRow = NSStackView()
         modelRow.orientation = .horizontal
         modelRow.spacing = 10
-        modelRow.addArrangedSubview(label("排序模型"))
-        cloudModelPopup.addItems(
-            withTitles: RimeAICloudConfiguration.rankingModelIDs
+        modelRow.addArrangedSubview(label("模型名称"))
+        cloudModelComboBox.usesDataSource = false
+        cloudModelComboBox.completes = true
+        cloudModelComboBox.addItems(
+            withObjectValues: RimeAICloudConfiguration.rankingModelIDs
         )
-        cloudModelPopup.target = self
-        cloudModelPopup.action = #selector(cloudModelChanged(_:))
-        cloudModelPopup.identifier = NSUserInterfaceItemIdentifier(
+        cloudModelComboBox.target = self
+        cloudModelComboBox.action = #selector(cloudModelChanged(_:))
+        cloudModelComboBox.identifier = NSUserInterfaceItemIdentifier(
             "settings.cloud-model"
         )
-        cloudModelPopup.setAccessibilityLabel("云端排序模型")
-        modelRow.addArrangedSubview(cloudModelPopup)
+        cloudModelComboBox.setAccessibilityLabel("云端模型名称")
+        modelRow.addArrangedSubview(cloudModelComboBox)
         cloudStack.addArrangedSubview(modelRow)
+        modelRow.widthAnchor.constraint(
+            equalTo: cloudStack.widthAnchor
+        ).isActive = true
 
-        apiKeyField.placeholderString = "GLM 云端 API Key（保存至 ~/.config/rimeai/cloud.env）"
+        apiKeyField.placeholderString = "云端 API Key（保存至 ~/.config/rimeai/cloud.env）"
         apiKeyField.translatesAutoresizingMaskIntoConstraints = false
         apiKeyField.identifier = NSUserInterfaceItemIdentifier(
             "settings.cloud-api-key"

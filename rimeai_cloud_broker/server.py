@@ -45,6 +45,9 @@ from .cloud_model import (
     VOICE_TRANSFORM_POLISH_STYLES,
     VOICE_TRANSFORM_TARGET_LANGUAGES,
     _han_count,
+    is_valid_endpoint,
+    is_valid_model_id,
+    is_valid_provider_type,
 )
 from .decision_journal import (
     RESOLVABLE_OUTCOMES,
@@ -62,6 +65,15 @@ def _validate_optional_domain(value: Any) -> None:
         return
     if not isinstance(value, str) or DOMAIN_PATTERN.fullmatch(value) is None:
         raise ValueError("domain is invalid")
+
+
+def _validate_optional_provider_and_endpoint(message: dict[str, Any]) -> None:
+    provider_type = message.get("provider_type")
+    if provider_type is not None and not is_valid_provider_type(provider_type):
+        raise ValueError("provider_type is invalid")
+    endpoint = message.get("endpoint")
+    if endpoint is not None and not is_valid_endpoint(endpoint):
+        raise ValueError("endpoint is invalid")
 
 
 class CandidateRanker(Protocol):
@@ -124,8 +136,9 @@ def validate_request(message: Any) -> dict[str, Any]:
     # of Swift CloudInferenceRequest.isValid (tier removal 2026-10-13).
     if re.fullmatch(r"[A-Za-z']+", message["pinyin"]) is None:
         raise ValueError("pinyin is invalid")
-    if message.get("model_id") not in ALLOWED_MODELS:
+    if not is_valid_model_id(message.get("model_id")):
         raise ValueError("model is not allowed")
+    _validate_optional_provider_and_endpoint(message)
     deadline = message.get("deadline_ms")
     if (
         not isinstance(deadline, int)
@@ -198,8 +211,9 @@ def validate_continuation_request(message: Any) -> dict[str, Any]:
     }.items():
         if not _bounded_string(message.get(field), maximum):
             raise ValueError(f"{field} is invalid")
-    if message.get("model_id") not in CONTINUATION_ALLOWED_MODELS:
+    if not is_valid_model_id(message.get("model_id")):
         raise ValueError("model is not allowed")
+    _validate_optional_provider_and_endpoint(message)
     deadline = message.get("deadline_ms")
     if (
         not isinstance(deadline, int)
@@ -260,8 +274,9 @@ def validate_voice_transform_request(message: Any) -> dict[str, Any]:
     }.items():
         if not _bounded_string(message.get(field), maximum):
             raise ValueError(f"{field} is invalid")
-    if message.get("model_id") not in VOICE_TRANSFORM_ALLOWED_MODELS:
+    if not is_valid_model_id(message.get("model_id")):
         raise ValueError("model is not allowed")
+    _validate_optional_provider_and_endpoint(message)
     deadline = message.get("deadline_ms")
     if (
         not isinstance(deadline, int)
@@ -564,6 +579,7 @@ class CloudBrokerServer:
                         "text-generation",
                         "continuation-generation",
                         "voice-transform",
+                        "multi-provider",
                     ]
                     if self.decision_journal is not None:
                         capabilities.append("sentence-feedback")

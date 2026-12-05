@@ -468,6 +468,8 @@ public final class RimeAISettingsStore: @unchecked Sendable {
         public static let offlineLockEnabled = "RimeAIOfflineLockEnabled"
         public static let cloudConfigured = "RimeAICloudConfigured"
         public static let cloudModelID = "RimeAICloudModelID"
+        public static let cloudProviderType = "RimeAICloudProviderType"
+        public static let cloudEndpoint = "RimeAICloudEndpoint"
         public static let voiceEnabled = "RimeAIVoiceEnabled"
         public static let voiceShortcut = "RimeAIVoiceShortcut"
         public static let voiceSecondaryShortcut =
@@ -645,21 +647,57 @@ public final class RimeAISettingsStore: @unchecked Sendable {
         }
     }
 
+    public var cloudProviderType: RimeAICloudProviderType {
+        get {
+            guard
+                let raw = defaults.string(forKey: Keys.cloudProviderType),
+                let parsed = RimeAICloudProviderType(rawValue: raw)
+            else {
+                return RimeAICloudConfiguration.defaultProviderType
+            }
+            return parsed
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.cloudProviderType)
+            notifySettingsChanged()
+        }
+    }
+
+    public var cloudEndpoint: String {
+        get {
+            guard
+                let stored = defaults.string(forKey: Keys.cloudEndpoint),
+                RimeAICloudConfiguration.isValidEndpoint(stored)
+            else {
+                return cloudProviderType.defaultEndpoint
+            }
+            return stored.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let validated = RimeAICloudConfiguration.isValidEndpoint(trimmed)
+                ? trimmed
+                : cloudProviderType.defaultEndpoint
+            defaults.set(validated, forKey: Keys.cloudEndpoint)
+            notifySettingsChanged()
+        }
+    }
+
     public var cloudModelID: String {
         get {
             guard
                 let stored = defaults.string(forKey: Keys.cloudModelID),
-                RimeAICloudConfiguration.rankingModelIDs.contains(stored)
+                RimeAICloudConfiguration.isValidModelID(stored)
             else {
-                return RimeAICloudConfiguration.defaultRankingModelID
+                return cloudProviderType.defaultModelID
             }
-            return stored
+            return stored.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         set {
-            let validated = RimeAICloudConfiguration.rankingModelIDs
-                .contains(newValue)
-                ? newValue
-                : RimeAICloudConfiguration.defaultRankingModelID
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let validated = RimeAICloudConfiguration.isValidModelID(trimmed)
+                ? trimmed
+                : cloudProviderType.defaultModelID
             defaults.set(validated, forKey: Keys.cloudModelID)
             notifySettingsChanged()
         }
@@ -1774,15 +1812,13 @@ extension RimeAISettingsStore {
         guard snapshot.offlineLockEnabled else {
             throw RimeAISettingsImportError.offlineLockRequired
         }
-        guard snapshot.cloudProvider == RimeAICloudConfiguration.provider else {
+        guard !snapshot.cloudProvider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw RimeAISettingsImportError.unsupportedCloudProvider
         }
-        guard snapshot.cloudEndpoint
-            == RimeAICloudConfiguration.endpoint.absoluteString
-        else {
+        guard RimeAICloudConfiguration.isValidEndpoint(snapshot.cloudEndpoint) else {
             throw RimeAISettingsImportError.unsupportedCloudEndpoint
         }
-        guard RimeAICloudConfiguration.rankingModelIDs.contains(
+        guard RimeAICloudConfiguration.isValidModelID(
             snapshot.cloudModelID
         ) else {
             throw RimeAISettingsImportError.unsupportedCloudModelID

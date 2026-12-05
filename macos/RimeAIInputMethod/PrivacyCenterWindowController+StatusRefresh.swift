@@ -35,8 +35,9 @@ extension PrivacyCenterWindowController {
                     return
                 }
                 self.cloudStatusLabel.stringValue =
-                    "云增强：\(status) · "
-                    + RimeAICloudConfiguration.endpoint.absoluteString
+                    "云增强：\(status) · \(self.settings.cloudProviderType.displayName) · "
+                    + "\(self.settings.cloudModelID) · "
+                    + self.settings.cloudEndpoint
             }
         }
         diagnosticsObserver = NotificationCenter.default.addObserver(
@@ -153,9 +154,15 @@ extension PrivacyCenterWindowController {
     }
 
     private func refreshApplicationPolicies() {
-        cloudModelPopup.selectItem(
-            withTitle: settings.cloudModelID
-        )
+        let provider = settings.cloudProviderType
+        if let providerIndex = RimeAICloudProviderType.allCases.firstIndex(of: provider) {
+            cloudProviderPopup.selectItem(at: providerIndex)
+        }
+        cloudEndpointField.stringValue = settings.cloudEndpoint
+        cloudEndpointField.placeholderString = provider.defaultEndpoint
+        cloudModelComboBox.removeAllItems()
+        cloudModelComboBox.addItems(withObjectValues: provider.suggestedModelIDs)
+        cloudModelComboBox.stringValue = settings.cloudModelID
         contextPopup.selectItem(
             at: [
                 ContextPolicy.strict: 0,
@@ -364,8 +371,9 @@ extension PrivacyCenterWindowController {
             let hasCredential = try credentialStore.containsAPIKey()
             if settings.cloudConfigured, hasCredential {
                 cloudStatusLabel.stringValue =
-                    "云增强：已启用 · \(RimeAICloudConfiguration.provider) · "
-                    + RimeAICloudConfiguration.endpoint.absoluteString
+                    "云增强：已启用 · \(settings.cloudProviderType.displayName) · "
+                    + "\(settings.cloudModelID) · "
+                    + settings.cloudEndpoint
             } else if settings.cloudConfigured {
                 cloudStatusLabel.stringValue =
                     "云增强：已启用 · 凭据文件不存在或为空"
@@ -636,7 +644,7 @@ extension PrivacyCenterWindowController {
         let color: NSColor
         guard let configured = settings.voiceSecondaryShortcut else {
             message =
-                "未绑定备用快捷键；可再绑定一个键（例如内置键盘用 Fn、外接键盘用 右 ⌘），两者均可随时触发听写"
+                "未绑定备用快捷键；可再绑定一个键（例如内置键盘用 Fn、外接键盘用 右 ⌘ 或 右 ⌃），两者均可随时触发听写"
             color = .secondaryLabelColor
             if voiceSecondaryShortcutStatusLabel.stringValue != message
                 || voiceSecondaryShortcutStatusLabel.textColor != color

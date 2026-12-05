@@ -131,7 +131,7 @@ public struct CloudInferenceRequest: Codable, Equatable, Sendable {
             && !bundleIdentifier.isEmpty
             && !appSessionID.isEmpty
             && !clientSessionID.isEmpty
-            && RimeAICloudConfiguration.rankingModelIDs.contains(modelID)
+            && RimeAICloudConfiguration.isValidModelID(modelID)
             && (1 ... 30_000).contains(deadlineMilliseconds)
             && !pinyin.isEmpty
             && pinyin.utf8.count <= 256

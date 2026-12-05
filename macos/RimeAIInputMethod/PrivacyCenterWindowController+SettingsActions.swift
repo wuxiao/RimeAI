@@ -537,11 +537,36 @@ extension PrivacyCenterWindowController {
         settings.clearEphemeralData()
     }
 
-    @objc func cloudModelChanged(_ sender: NSPopUpButton) {
-        guard let modelID = sender.selectedItem?.title else {
+    @objc func cloudProviderChanged(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem
+        let cases = RimeAICloudProviderType.allCases
+        guard index >= 0, index < cases.count else {
             return
         }
-        settings.cloudModelID = modelID
+        let provider = cases[index]
+        settings.cloudProviderType = provider
+        settings.cloudEndpoint = provider.defaultEndpoint
+        settings.cloudModelID = provider.defaultModelID
+        refresh()
+    }
+
+    @objc func cloudEndpointChanged(_ sender: NSTextField) {
+        let trimmed = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if RimeAICloudConfiguration.isValidEndpoint(trimmed) {
+            settings.cloudEndpoint = trimmed
+        } else {
+            sender.stringValue = settings.cloudEndpoint
+        }
+        refresh()
+    }
+
+    @objc func cloudModelChanged(_ sender: NSComboBox) {
+        let trimmed = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if RimeAICloudConfiguration.isValidModelID(trimmed) {
+            settings.cloudModelID = trimmed
+        } else {
+            sender.stringValue = settings.cloudModelID
+        }
     }
 
 
@@ -551,8 +576,18 @@ extension PrivacyCenterWindowController {
         }
         do {
             try credentialStore.saveAPIKey(apiKeyField.stringValue)
-            settings.cloudModelID = cloudModelPopup.selectedItem?.title
-                ?? RimeAICloudConfiguration.defaultRankingModelID
+            let endpointText = cloudEndpointField.stringValue.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            if RimeAICloudConfiguration.isValidEndpoint(endpointText) {
+                settings.cloudEndpoint = endpointText
+            }
+            let modelText = cloudModelComboBox.stringValue.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            if RimeAICloudConfiguration.isValidModelID(modelText) {
+                settings.cloudModelID = modelText
+            }
             settings.cloudConfigured = true
             apiKeyField.stringValue = ""
             reconcileRuntime(
