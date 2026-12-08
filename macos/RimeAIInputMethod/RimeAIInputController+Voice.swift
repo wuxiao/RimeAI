@@ -154,6 +154,10 @@ extension RimeAIInputController {
             ? Self.contextStore.retainedContext(for: bundleIdentifier)
             : ""
         candidatePanel.hide()
+        // 此前全局会话、跨应用移交或另一控制器失活会把 runtime.currentOwner 留在
+        // globalOwner/nil，而复用的已激活 IMK 控制器（isHostActive == true）不会再走
+        // beginHostActivation；启动前必须显式 claim，避免 runtime.start 静默返回 false。
+        runtime.claim(owner: self)
         let started = runtime.start(
             owner: self,
             client: clientObject,

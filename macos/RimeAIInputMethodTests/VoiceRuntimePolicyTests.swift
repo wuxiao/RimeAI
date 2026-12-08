@@ -250,6 +250,102 @@ final class VoiceRuntimePolicyTests: XCTestCase {
                 lastKeyDownActivityAt: 20.08
             )
         )
+
+        // 轻微系统时钟/IPC 抖动（<= 5ms）不应误吞干净的 Fn / 右 ⌘ 点按。
+        guardState.armed(lastPointerActivityAt: 10.0, lastKeyDownActivityAt: 20.0)
+        XCTAssertFalse(
+            guardState.pointerActivityIntervened(
+                lastPointerActivityAt: 10.003,
+                lastKeyDownActivityAt: 20.003
+            )
+        )
+    }
+
+    func testRuntimeRecoversOrphanedSessionWhenActiveOwnerDeallocates() {
+        final class EphemeralVoiceOwner: VoiceDictationRuntimeOwner {
+            func voiceRuntimeTargetIsValid(
+                client: AnyObject,
+                appSessionID: String,
+                selection: NSRange,
+                anchorRect: NSRect
+            ) -> Bool { true }
+
+            func voiceRuntimeCommit(
+                _ text: String,
+                client: AnyObject,
+                appSessionID: String,
+                selection: NSRange,
+                anchorRect: NSRect
+            ) -> Bool { false }
+
+            func voiceRuntimeDidBecomeUnavailable() {}
+            func voiceRuntimeDidBecomeAvailable() {}
+            func voiceRuntimeSecureInputDetected() {}
+        }
+
+        let runtime = VoiceDictationRuntime.shared
+        runtime.shutdown()
+        defer { runtime.shutdown() }
+
+        var ephemeralOwner: EphemeralVoiceOwner? = EphemeralVoiceOwner()
+        let owner = ephemeralOwner!
+        runtime.claim(owner: owner)
+        let started = runtime.start(
+            owner: owner,
+            client: owner,
+            context: VoiceDictationSessionContext(
+                compositionID: UUID(),
+                appSessionID: "test-orphan-session",
+                bundleID: "com.apple.TextEdit"
+            ),
+            selection: NSRange(location: 0, length: 0),
+            anchorRect: NSRect(x: 10, y: 10, width: 2, height: 18),
+            hasEditableTarget: true
+        )
+        func isActiveRecordingPhase(_ phase: VoiceDictationClientPhase) -> Bool {
+            switch phase {
+            case .connecting, .listening:
+                return true
+            case .idle, .finalizing, .pendingConfirm, .disabled:
+                return false
+            }
+        }
+
+        XCTAssertTrue(started)
+        XCTAssertTrue(
+            isActiveRecordingPhase(runtime.phase),
+            "启动后应进入 connecting 或 listening，实际为 \(runtime.phase)"
+        )
+
+        // 模拟 IMK 控制器在未调用 deactivateServer 的情况下被释放（activeOwner 变 nil）。
+        ephemeralOwner = nil
+        runtime.stopActiveSession()
+        XCTAssertEqual(
+            runtime.phase,
+            .idle,
+            "activeOwner 释放后再次触发停止快捷键必须清理悬空会话回到 idle，不能永久卡死"
+        )
+
+        // 再次由新 owner claim 并启动应正常成功，不会静默无响应。
+        let nextOwner = EphemeralVoiceOwner()
+        runtime.claim(owner: nextOwner)
+        let restarted = runtime.start(
+            owner: nextOwner,
+            client: nextOwner,
+            context: VoiceDictationSessionContext(
+                compositionID: UUID(),
+                appSessionID: "test-next-session",
+                bundleID: "com.apple.TextEdit"
+            ),
+            selection: NSRange(location: 0, length: 0),
+            anchorRect: NSRect(x: 10, y: 10, width: 2, height: 18),
+            hasEditableTarget: true
+        )
+        XCTAssertTrue(restarted)
+        XCTAssertTrue(
+            isActiveRecordingPhase(runtime.phase),
+            "恢复后再次启动应进入 connecting 或 listening，实际为 \(runtime.phase)"
+        )
     }
 
     // MARK: - 边说边润色（分句流水线）

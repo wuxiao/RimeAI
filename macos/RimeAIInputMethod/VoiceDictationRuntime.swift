@@ -568,6 +568,9 @@ final class VoiceDictationRuntime {
         recentContext: String = ""
     ) -> Bool {
         guard currentOwner === owner else {
+            voiceDictationLog.notice(
+                "语音启动被跳过 reason=ownerMismatch hasCurrentOwner=\(self.currentOwner != nil ? 1 : 0, privacy: .public)"
+            )
             return false
         }
         guard !IsSecureEventInputEnabled() else {
@@ -575,6 +578,9 @@ final class VoiceDictationRuntime {
             return false
         }
         guard phase == .idle else {
+            voiceDictationLog.notice(
+                "语音启动被跳过 reason=nonIdlePhase phase=\(String(describing: self.phase), privacy: .public)"
+            )
             return false
         }
         // 麦克风权限被拒或服务熔断后不再反复连接 helper：由调用方给出原因提示。
@@ -643,6 +649,9 @@ final class VoiceDictationRuntime {
         coordinator.startDictation(context)
 
         guard phase == .connecting else {
+            voiceDictationLog.notice(
+                "语音启动未能进入 connecting 阶段 phase=\(String(describing: self.phase), privacy: .public)"
+            )
             clearTarget(hidePanel: true)
             return false
         }
@@ -683,6 +692,7 @@ final class VoiceDictationRuntime {
     /// 跨控制器结束当前活跃录音（例如录音中途焦点切换后再按一次右 ⌘ 结束）。
     func stopActiveSession() {
         guard let owner = activeOwner else {
+            recoverOrphanedSessionIfNeeded(reason: .userAbort)
             return
         }
         stopCurrentSession(owner: owner)
@@ -779,6 +789,7 @@ final class VoiceDictationRuntime {
         onReadyToRestart: @escaping () -> Void
     ) {
         guard isTransforming, let owner = activeOwner else {
+            recoverOrphanedSessionIfNeeded(reason: .sessionSwitch)
             onReadyToRestart()
             return
         }
@@ -824,6 +835,7 @@ final class VoiceDictationRuntime {
               !isTransforming,
               let owner = activeOwner
         else {
+            recoverOrphanedSessionIfNeeded(reason: .sessionSwitch)
             onReadyToRestart()
             return
         }
@@ -847,6 +859,11 @@ final class VoiceDictationRuntime {
         onReadyToRestart: @escaping () -> Void
     ) {
         guard case .finalizing = phase else {
+            onReadyToRestart()
+            return
+        }
+        guard activeOwner != nil else {
+            recoverOrphanedSessionIfNeeded(reason: .sessionSwitch)
             onReadyToRestart()
             return
         }
@@ -2236,6 +2253,9 @@ final class VoiceDictationRuntime {
     }
 
     private func handleMicrophoneDenied(generation: UUID?) {
+        // 状态机已将 microphoneDenied 置位：即便 generation 已失配也必须同步
+        // permissionBlocked，防止 startBlocker 为 nil 却被状态机永久静默拒绝。
+        setPermissionBlocked(true)
         guard let generation, generation == activeGeneration else {
             return
         }
@@ -2250,7 +2270,6 @@ final class VoiceDictationRuntime {
             VoiceHotKeyManager.shared.deactivate(owner: owner)
             owner.voiceRuntimeDidBecomeUnavailable()
         }
-        setPermissionBlocked(true)
         presentFailure(
             "麦克风或语音识别权限已被拒绝。请在系统设置的“隐私与安全性”中允许 "
                 + "RimeAI Voice Helper 使用这两项权限，然后点“重试”。",
@@ -2260,6 +2279,10 @@ final class VoiceDictationRuntime {
     }
 
     private func handleDisabled(generation: UUID?) {
+        NotificationCenter.default.post(
+            name: .rimeAIVoiceServiceStateDidChange,
+            object: self
+        )
         guard let generation, generation == activeGeneration else {
             return
         }
@@ -2412,7 +2435,9 @@ final class VoiceDictationRuntime {
 
     private func validateActiveSession() {
         guard let owner = activeOwner else {
-            clearTarget(hidePanel: !isShowingPersistentCopy)
+            if !recoverOrphanedSessionIfNeeded(reason: .sessionSwitch) {
+                clearTarget(hidePanel: !isShowingPersistentCopy)
+            }
             return
         }
         if IsSecureEventInputEnabled() {
@@ -2420,6 +2445,32 @@ final class VoiceDictationRuntime {
             return
         }
         sampleTargetValidity(owner: owner)
+    }
+
+    /// 宿主控制器已释放（弱引用 `activeOwner == nil`）但底层 coordinator 仍处于活跃态时，
+    /// 必须显式取消 coordinator 并清场，否则由于录音期不设 delta 超时，后续所有快捷键都会永久卡死。
+    @discardableResult
+    private func recoverOrphanedSessionIfNeeded(
+        reason: VoiceDictationCancelReason
+    ) -> Bool {
+        guard activeOwner == nil else {
+            return false
+        }
+        let isOrphanedSession: Bool
+        switch phase {
+        case .connecting, .listening, .finalizing, .pendingConfirm:
+            isOrphanedSession = true
+        case .idle, .disabled:
+            isOrphanedSession = isTransforming
+        }
+        guard isOrphanedSession else {
+            return false
+        }
+        voiceDictationLog.notice(
+            "清理悬空语音会话 phase=\(String(describing: self.phase), privacy: .public) transforming=\(self.isTransforming ? 1 : 0, privacy: .public)"
+        )
+        invalidateActiveSession(reason: reason)
+        return true
     }
 
     private var isTargetAppFrontmost: Bool {
@@ -2618,9 +2669,12 @@ final class VoiceDictationRuntime {
         }
         cancelActiveTransform()
         audioMuter.restoreImmediately()
-        if reason == .secureInput {
+        switch reason {
+        case .secureInput:
             coordinator.secureInputChanged(active: true)
-        } else {
+        case .userAbort:
+            coordinator.userCancelled()
+        default:
             coordinator.sessionSwitched()
         }
         if hadActiveSession {

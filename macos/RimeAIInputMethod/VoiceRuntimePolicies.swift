@@ -515,7 +515,7 @@ struct VoiceModifierTapPointerGuard: Equatable {
         guard let current else {
             return false
         }
-        return current > armed + 0.001
+        return current > armed + 0.005
     }
 }
 
@@ -529,39 +529,47 @@ enum VoicePointerActivity {
 
     /// 最近一次鼠标按下/滚轮事件的时间戳。与 `NSEvent.timestamp` 不同，
     /// 这里只需要在“按下”与“松开”两个时刻用同一时间基做相对比较。
+    /// 必须在每次 `secondsSinceLastEventType` IPC 返回后再采样 `systemUptime`，
+    /// 避免 WindowServer 冷启动/唤醒延迟把 IPC 耗时错算成时间戳漂移。
     static func lastPointerEventTimestamp(
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+        now: (() -> TimeInterval)? = nil
     ) -> TimeInterval? {
-        var intervals: [TimeInterval] = []
+        var latestTimestamp: TimeInterval?
         for eventType in trackedEventTypes {
             let interval = CGEventSource.secondsSinceLastEventType(
                 .combinedSessionState,
                 eventType: eventType
             )
+            let sampledNow = now?() ?? ProcessInfo.processInfo.systemUptime
             // 从未发生过的类型会返回极大值或负值。
             guard interval.isFinite, interval >= 0, interval < 1e9 else {
                 continue
             }
-            intervals.append(interval)
+            let eventTimestamp = sampledNow - interval
+            if let currentLatest = latestTimestamp {
+                if eventTimestamp > currentLatest {
+                    latestTimestamp = eventTimestamp
+                }
+            } else {
+                latestTimestamp = eventTimestamp
+            }
         }
-        guard let mostRecent = intervals.min() else {
-            return nil
-        }
-        return now - mostRecent
+        return latestTimestamp
     }
 
     /// 最近一次非修饰键 `keyDown` 的系统时间戳（仅统计时间，不读取键位与字符）。
     /// 用于跨输入法全局监听右 `⌘` 时，即便无输入监控权限也能精准拦截 `右⌘+C/V` 等组合。
     static func lastKeyDownEventTimestamp(
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+        now: (() -> TimeInterval)? = nil
     ) -> TimeInterval? {
         let interval = CGEventSource.secondsSinceLastEventType(
             .combinedSessionState,
             eventType: .keyDown
         )
+        let sampledNow = now?() ?? ProcessInfo.processInfo.systemUptime
         guard interval.isFinite, interval >= 0, interval < 1e9 else {
             return nil
         }
-        return now - interval
+        return sampledNow - interval
     }
 }
