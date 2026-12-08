@@ -477,6 +477,100 @@ final class SettingsWindowSupportTests: XCTestCase {
         )
     }
 
+    func testShortcutCaptureButtonCapturesRightControlOnCleanReleaseAndAllowsControlShiftCombo() throws {
+        let button = SettingsShortcutCaptureButton()
+        var captured: [(UInt16, NSEvent.ModifierFlags)] = []
+        button.onKeyEvent = { keyCode, flags in
+            captured.append((keyCode, flags))
+        }
+        button.beginCapture()
+        defer { button.cancelCapture() }
+
+        func makeFlags(_ keyCode: UInt16, _ flags: NSEvent.ModifierFlags) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(
+                with: .flagsChanged,
+                location: .zero,
+                modifierFlags: flags,
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: keyCode
+            ))
+        }
+
+        // 1. Clean Right Control tap commits on release (not on press)
+        button.flagsChanged(with: try makeFlags(VoiceDictationShortcut.rightControlKeyCode, [.control]))
+        XCTAssertTrue(captured.isEmpty)
+        button.flagsChanged(with: try makeFlags(VoiceDictationShortcut.rightControlKeyCode, []))
+        XCTAssertEqual(captured.count, 1)
+        XCTAssertEqual(
+            VoiceHotKeyManager.makeShortcut(keyCode: captured[0].0, modifierFlags: captured[0].1),
+            .rightControl
+        )
+
+        // 2. Works with Caps Lock toggled on
+        button.flagsChanged(with: try makeFlags(VoiceDictationShortcut.rightControlKeyCode, [.control, .capsLock]))
+        button.flagsChanged(with: try makeFlags(VoiceDictationShortcut.rightControlKeyCode, [.capsLock]))
+        XCTAssertEqual(captured.count, 2)
+        XCTAssertEqual(
+            VoiceHotKeyManager.makeShortcut(keyCode: captured[1].0, modifierFlags: captured[1].1),
+            .rightControl
+        )
+
+        // 3. Left Control (keyCode 59) is ignored
+        button.flagsChanged(with: try makeFlags(59, [.control]))
+        button.flagsChanged(with: try makeFlags(59, []))
+        XCTAssertEqual(captured.count, 2)
+
+        // 4. Holding Right Control to record Control-Shift-V captures the combo, not Right Control
+        let vKeyDown = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.control, .shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "v",
+            charactersIgnoringModifiers: "v",
+            isARepeat: false,
+            keyCode: 9
+        ))
+        button.flagsChanged(with: try makeFlags(VoiceDictationShortcut.rightControlKeyCode, [.control]))
+        button.flagsChanged(with: try makeFlags(56, [.control, .shift]))
+        button.keyDown(with: vKeyDown)
+        button.flagsChanged(with: try makeFlags(56, [.control]))
+        button.flagsChanged(with: try makeFlags(VoiceDictationShortcut.rightControlKeyCode, []))
+        XCTAssertEqual(captured.count, 3)
+        XCTAssertEqual(
+            VoiceHotKeyManager.makeShortcut(keyCode: captured[2].0, modifierFlags: captured[2].1),
+            VoiceDictationShortcut(keyCode: 9, modifiers: [.control, .shift])
+        )
+
+        // 5. Right Control + invalid key (Ctrl-A) does not capture Right Control on release
+        let aKeyDown = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.control],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "a",
+            charactersIgnoringModifiers: "a",
+            isARepeat: false,
+            keyCode: 0
+        ))
+        button.flagsChanged(with: try makeFlags(VoiceDictationShortcut.rightControlKeyCode, [.control]))
+        button.keyDown(with: aKeyDown)
+        button.flagsChanged(with: try makeFlags(VoiceDictationShortcut.rightControlKeyCode, []))
+        XCTAssertEqual(captured.count, 4)
+        XCTAssertNil(
+            VoiceHotKeyManager.makeShortcut(keyCode: captured[3].0, modifierFlags: captured[3].1)
+        )
+    }
+
     func testSettingsActionStatusChangePostsNotification() {
         let center = SettingsActionStatusCenter.shared
         center.update(SettingsActionStatus(

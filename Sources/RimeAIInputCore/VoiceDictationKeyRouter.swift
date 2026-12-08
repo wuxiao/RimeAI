@@ -56,30 +56,32 @@ public struct VoiceDictationShortcut: Codable, Equatable, Sendable {
     ]
 
     public static let rightCommandKeyCode: UInt16 = 54
+    public static let rightControlKeyCode: UInt16 = 62
     public static let functionKeyCode: UInt16 = 63
 
     public let keyCode: UInt16
     public let modifiers: VoiceDictationKeyModifiers
     public static let validationFailureDescription =
         "语音快捷键仅支持 Control-Shift 或 Option-Shift 搭配字母、数字或标点键，"
-        + "或单独点按 Fn、右侧 Command（右 ⌘）；其他组合可能占用 VoiceOver、macOS 系统或编辑命令。"
+        + "或单独点按 Fn、右侧 Command（右 ⌘）、右侧 Control（右 ⌃）；其他组合可能占用 VoiceOver、macOS 系统或编辑命令。"
 
     public static func isAllowedModifierTap(
         keyCode: UInt16,
         modifiers: VoiceDictationKeyModifiers
     ) -> Bool {
         (keyCode == rightCommandKeyCode && modifiers == [.command])
+            || (keyCode == rightControlKeyCode && modifiers == [.control])
             || (keyCode == functionKeyCode && modifiers == [.function])
     }
 
-    /// 是否为单修饰键点按切换模式（Fn 或右侧 Command：按一下开始、再按一下结束）。
+    /// 是否为单修饰键点按切换模式（Fn、右侧 Command 或右侧 Control：按一下开始、再按一下结束）。
     public var isModifierTap: Bool {
         Self.isAllowedModifierTap(keyCode: keyCode, modifiers: modifiers)
     }
 
     /// 快捷键修饰键接受精确的 Control-Shift / Option-Shift + 普通键，
-    /// 或单独点按 Fn（keyCode 63）/ 右侧 Command（keyCode 54，切换开始/结束）。
-    /// 左侧 Command、VoiceOver Control-Option、单修饰键组合与三修饰键空间整体保留，
+    /// 或单独点按 Fn（keyCode 63）/ 右侧 Command（keyCode 54）/ 右侧 Control（keyCode 62，切换开始/结束）。
+    /// 左侧 Command、左侧 Control、VoiceOver Control-Option、单修饰键组合与三修饰键空间整体保留，
     /// 避免依赖会随系统版本扩张的 Apple 快捷键枚举。
     public init?(
         keyCode: UInt16,
@@ -118,6 +120,11 @@ public struct VoiceDictationShortcut: Codable, Equatable, Sendable {
         modifiers: [.command]
     )!
 
+    public static let rightControl = Self(
+        keyCode: rightControlKeyCode,
+        modifiers: [.control]
+    )!
+
     /// 备用（第二）听写快捷键的出厂默认值：外接键盘用右 ⌘，与主快捷键的默认值 Fn
     /// 分别对应外接键盘与内置键盘；与当前主快捷键重复时视为未绑定。
     public static let defaultSecondary = rightCommand
@@ -151,6 +158,9 @@ public struct VoiceDictationShortcut: Codable, Equatable, Sendable {
         }
         if keyCode == Self.rightCommandKeyCode && modifiers == [.command] {
             return "右 ⌘"
+        }
+        if keyCode == Self.rightControlKeyCode && modifiers == [.control] {
+            return "右 ⌃"
         }
         var result = ""
         if modifiers.contains(.control) {
@@ -367,8 +377,8 @@ public enum VoiceDictationKeyRouter {
     }
 }
 
-/// 纯逻辑状态机：识别“单独点按目标修饰键（Fn 或右侧 Command，按一下松开，期间未按其他键或修饰键）”。
-/// 用于切换式语音听写（按一下启动，再按一下结束），不干扰 `Fn+F1` / `右⌘+C/V` 等组合快捷键。
+/// 纯逻辑状态机：识别“单独点按目标修饰键（Fn、右侧 Command 或右侧 Control，按一下松开，期间未按其他键或修饰键）”。
+/// 用于切换式语音听写（按一下启动，再按一下结束），不干扰 `Fn+F1` / `右⌘+C/V` / `右⌃+C/Space` 等组合快捷键。
 public struct VoiceModifierTapDetector: Equatable, Sendable {
     public static let maximumTapDurationSeconds: TimeInterval = 0.65
 

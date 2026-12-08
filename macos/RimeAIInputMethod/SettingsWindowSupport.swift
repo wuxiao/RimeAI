@@ -63,6 +63,7 @@ final class SettingsShortcutCaptureButton: NSButton {
     private var eventMonitor: Any?
     private var showsValidationError = false
     private var errorResetWorkItem: DispatchWorkItem?
+    private var pendingRightControlCapture = false
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -79,7 +80,7 @@ final class SettingsShortcutCaptureButton: NSButton {
         widthAnchor.constraint(equalToConstant: Self.keycapWidth).isActive = true
         heightAnchor.constraint(equalToConstant: Self.keycapHeight).isActive = true
         setAccessibilityLabel("编辑语音快捷键")
-        setAccessibilityHelp("点击后按下新的快捷键、Fn 或右侧 Command 键；按 Esc 取消。")
+        setAccessibilityHelp("点击后按下新的快捷键、Fn、右侧 Command 或右侧 Control 键；按 Esc 取消。")
         refreshKeycapColors()
     }
 
@@ -120,6 +121,7 @@ final class SettingsShortcutCaptureButton: NSButton {
         }
         isCapturing = true
         showsValidationError = false
+        pendingRightControlCapture = false
         title = Self.capturingTitle
         setAccessibilityValue("正在等待新快捷键")
         onCaptureStateChanged?(true)
@@ -142,6 +144,7 @@ final class SettingsShortcutCaptureButton: NSButton {
     func finishCapture(displayName: String?) {
         removeEventMonitor()
         isCapturing = false
+        pendingRightControlCapture = false
         clearValidationError()
         showShortcut(displayName, emptyTitle: emptyShortcutTitle)
         onCaptureStateChanged?(false)
@@ -154,6 +157,7 @@ final class SettingsShortcutCaptureButton: NSButton {
         }
         removeEventMonitor()
         isCapturing = false
+        pendingRightControlCapture = false
         clearValidationError()
         showShortcut(currentDisplayName, emptyTitle: emptyShortcutTitle)
         onCaptureStateChanged?(false)
@@ -227,7 +231,8 @@ final class SettingsShortcutCaptureButton: NSButton {
 
     // MARK: - 录制
 
-    private static func isCapturableModifierTap(_ event: NSEvent) -> Bool {
+    /// 立即捕获的单修饰键（Fn 与右侧 Command 不参与合法的组合快捷键，按下即可提交）。
+    private static func isImmediateModifierTap(_ event: NSEvent) -> Bool {
         var semantic = event.modifierFlags.intersection(
             .deviceIndependentFlagsMask
         )
@@ -236,6 +241,38 @@ final class SettingsShortcutCaptureButton: NSButton {
             && semantic == [.command])
             || (event.keyCode == VoiceDictationShortcut.functionKeyCode
                 && semantic == [.function])
+    }
+
+    /// 处理录制期间的 `flagsChanged` 事件；返回 `true` 表示事件已消费并触发提交。
+    ///
+    /// 右侧 Control（`keyCode == 62`）同时也可能作为 `⌃⇧+键` 组合的修饰键，
+    /// 因此不在按下瞬间提交，而是“单独按下 → 期间未按其他键或修饰键 → 松开”时才提交。
+    private func handleCapturingFlagsChanged(_ event: NSEvent) -> Bool {
+        if Self.isImmediateModifierTap(event) {
+            pendingRightControlCapture = false
+            onKeyEvent?(event.keyCode, event.modifierFlags)
+            return true
+        }
+        var semantic = event.modifierFlags.intersection(
+            .deviceIndependentFlagsMask
+        )
+        semantic.remove([.capsLock, .numericPad])
+        if event.keyCode == VoiceDictationShortcut.rightControlKeyCode {
+            if semantic == [.control] {
+                pendingRightControlCapture = true
+                return false
+            }
+            if semantic.isEmpty, pendingRightControlCapture {
+                pendingRightControlCapture = false
+                onKeyEvent?(
+                    VoiceDictationShortcut.rightControlKeyCode,
+                    [.control]
+                )
+                return true
+            }
+        }
+        pendingRightControlCapture = false
+        return false
     }
 
     private func installEventMonitor() {
@@ -247,12 +284,12 @@ final class SettingsShortcutCaptureButton: NSButton {
                 return event
             }
             if event.type == .flagsChanged {
-                if Self.isCapturableModifierTap(event) {
-                    self.onKeyEvent?(event.keyCode, event.modifierFlags)
+                if self.handleCapturingFlagsChanged(event) {
                     return nil
                 }
                 return event
             }
+            self.pendingRightControlCapture = false
             if event.keyCode == 53 {
                 self.cancelCapture()
                 return nil
@@ -274,6 +311,7 @@ final class SettingsShortcutCaptureButton: NSButton {
             super.keyDown(with: event)
             return
         }
+        pendingRightControlCapture = false
         if event.keyCode == 53 {
             cancelCapture()
             return
@@ -286,8 +324,7 @@ final class SettingsShortcutCaptureButton: NSButton {
             super.flagsChanged(with: event)
             return
         }
-        if Self.isCapturableModifierTap(event) {
-            onKeyEvent?(event.keyCode, event.modifierFlags)
+        if handleCapturingFlagsChanged(event) {
             return
         }
         super.flagsChanged(with: event)

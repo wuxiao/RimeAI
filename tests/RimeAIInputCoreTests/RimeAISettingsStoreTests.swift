@@ -962,6 +962,30 @@ struct RimeAISettingsStoreTests {
         #expect(dest.voiceSecondaryShortcut == .rightCommand)
     }
 
+    @Test("primary and secondary voice shortcuts persist Right Control across reload and export/import")
+    func rightControlVoiceShortcutsPersistAndRoundTrip() throws {
+        let (store, defaults) = makeStore()
+        store.voiceSecondaryShortcut = .rightControl
+        #expect(store.voiceShortcut == .function)
+        #expect(store.voiceSecondaryShortcut == .rightControl)
+        #expect(store.voiceShortcuts == [.function, .rightControl])
+
+        let reloaded = RimeAISettingsStore(defaults: defaults)
+        #expect(reloaded.voiceSecondaryShortcut == .rightControl)
+
+        let exported = reloaded.exportSnapshot()
+        #expect(exported.voiceSecondaryShortcut == .rightControl)
+        let (dest, _) = makeStore()
+        try dest.applyImport(exported, hasCloudCredential: false)
+        #expect(dest.voiceSecondaryShortcut == .rightControl)
+
+        // Setting primary to Right Control clears a duplicate Right Control secondary
+        store.voiceShortcut = .rightControl
+        #expect(store.voiceShortcut == .rightControl)
+        #expect(store.voiceSecondaryShortcut == nil)
+        #expect(store.voiceShortcuts == [.rightControl])
+    }
+
     @Test("voice commits enter keyboard history only behind their own default-on switch")
     func voiceSharedHistorySwitch() throws {
         let (store, defaults) = makeStore()

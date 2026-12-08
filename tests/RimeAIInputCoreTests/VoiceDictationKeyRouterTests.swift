@@ -179,6 +179,8 @@ struct VoiceDictationKeyRouterTests {
         #expect(guidance.contains("仅支持 Control-Shift 或 Option-Shift"))
         #expect(guidance.contains("字母、数字或标点键"))
         #expect(guidance.contains("Fn"))
+        #expect(guidance.contains("右 ⌘"))
+        #expect(guidance.contains("右 ⌃"))
         #expect(guidance.contains("VoiceOver"))
         #expect(guidance.contains("系统或编辑命令"))
     }
@@ -500,6 +502,65 @@ struct VoiceDictationKeyRouterTests {
         #expect(!feed(54, [], 15.0))
     }
 
+    @Test("Right Control modifier tap shortcut is valid while Left Control stays rejected")
+    func rightControlShortcutAndTapDetector() throws {
+        let rightCtrl = try #require(
+            VoiceDictationShortcut(keyCode: 62, modifiers: [.control])
+        )
+        #expect(rightCtrl == .rightControl)
+        #expect(rightCtrl.isModifierTap)
+        #expect(rightCtrl.displayName == "右 ⌃")
+        #expect(VoiceDictationShortcut(keyCode: 59, modifiers: [.control]) == nil)
+        #expect(VoiceDictationShortcut(keyCode: 62, modifiers: []) == nil)
+        #expect(VoiceDictationShortcut(keyCode: 62, modifiers: [.control, .shift]) == nil)
+        #expect(VoiceDictationShortcut(keyCode: 62, modifiers: [.control, .option]) == nil)
+
+        // Codable round-trip
+        let encoded = try JSONEncoder().encode(rightCtrl)
+        let decoded = try JSONDecoder().decode(VoiceDictationShortcut.self, from: encoded)
+        #expect(decoded == rightCtrl)
+
+        var detector = VoiceModifierTapDetector()
+        func feed(
+            _ keyCode: UInt16,
+            _ modifiers: VoiceDictationKeyModifiers,
+            _ timestamp: TimeInterval
+        ) -> Bool {
+            detector.handleFlagsChanged(
+                keyCode: keyCode,
+                modifiers: modifiers,
+                timestamp: timestamp,
+                shortcut: rightCtrl
+            )
+        }
+
+        // Clean single tap triggers on release
+        #expect(!feed(62, [.control], 10.0))
+        #expect(feed(62, [], 10.12))
+
+        // Works when Caps Lock is toggled on
+        #expect(!feed(62, [.control, .capsLock], 10.5))
+        #expect(feed(62, [.capsLock], 10.62))
+
+        // Left Control (59) never triggers
+        #expect(!feed(59, [.control], 11.0))
+        #expect(!feed(59, [], 11.1))
+
+        // Right Control + another key (e.g. Right Ctrl + Space / C) cancels tap
+        #expect(!feed(62, [.control], 12.0))
+        detector.handleOtherKeyDown()
+        #expect(!feed(62, [], 12.15))
+
+        // Right Control + Shift cancels tap
+        #expect(!feed(62, [.control], 13.0))
+        #expect(!feed(56, [.control, .shift], 13.05))
+        #expect(!feed(62, [], 13.15))
+
+        // Holding too long (> 0.65s) does not trigger a tap
+        #expect(!feed(62, [.control], 14.0))
+        #expect(!feed(62, [], 15.0))
+    }
+
     @Test("Fn modifier tap shortcut is valid and triggers only on clean single tap")
     func functionKeyShortcutAndTapDetector() throws {
         let fnKey = try #require(
@@ -603,6 +664,51 @@ struct VoiceDictationKeyRouterTests {
         #expect(feed(54, [.function, .command], 32.05) == (false, false))
         #expect(feed(54, [.function], 32.10) == (false, false))
         #expect(feed(63, [], 32.15) == (false, false))
+    }
+
+    @Test("dual modifier-tap shortcuts (Fn + Right Control) trigger independently without cross-firing")
+    func dualModifierTapDetectorsForFnAndRightControl() {
+        let primary = VoiceDictationShortcut.function
+        let secondary = VoiceDictationShortcut.rightControl
+        #expect(VoiceDictationShortcut.displaySummary([primary, secondary]) == "Fn / 右 ⌃")
+
+        var primaryDetector = VoiceModifierTapDetector()
+        var secondaryDetector = VoiceModifierTapDetector()
+
+        func feed(
+            _ keyCode: UInt16,
+            _ modifiers: VoiceDictationKeyModifiers,
+            _ timestamp: TimeInterval
+        ) -> (primary: Bool, secondary: Bool) {
+            (
+                primaryDetector.handleFlagsChanged(
+                    keyCode: keyCode,
+                    modifiers: modifiers,
+                    timestamp: timestamp,
+                    shortcut: primary
+                ),
+                secondaryDetector.handleFlagsChanged(
+                    keyCode: keyCode,
+                    modifiers: modifiers,
+                    timestamp: timestamp,
+                    shortcut: secondary
+                )
+            )
+        }
+
+        // Clean Fn tap triggers only primary
+        #expect(feed(63, [.function], 40.0) == (false, false))
+        #expect(feed(63, [], 40.10) == (true, false))
+
+        // Clean Right Control tap triggers only secondary
+        #expect(feed(62, [.control], 41.0) == (false, false))
+        #expect(feed(62, [], 41.12) == (false, true))
+
+        // Pressing Fn + Right Control together cancels both detectors
+        #expect(feed(63, [.function], 42.0) == (false, false))
+        #expect(feed(62, [.function, .control], 42.05) == (false, false))
+        #expect(feed(62, [.function], 42.10) == (false, false))
+        #expect(feed(63, [], 42.15) == (false, false))
     }
 
     // MARK: - Commit raw text while a cloud transform is still running
